@@ -31,6 +31,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 DEFAULT_MAX_FILES = 950
 DEFAULT_MAX_BYTES = 45 * 1024 * 1024 * 1024  # 45 GiB
+DEFAULT_BRAND_LOGO = Path(__file__).resolve().parents[1] / "assets" / "brand_logo.jpg"
 
 JUNK_FILE_NAMES = {
     "thumbs.db",
@@ -610,7 +611,14 @@ class UnacceptableContentError(RuntimeError):
     """Raised when Internet Archive permanently rejects a file (e.g. corrupted PDF)."""
 
 
-def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: dict | None = None, retries: int = 6):
+def ia_upload_with_retries(
+    session,
+    identifier: str,
+    files_map: dict,
+    metadata: dict | None = None,
+    retries: int = 6,
+    queue_derive: bool = True,
+):
     last_err = ""
     for attempt in range(retries):
         try:
@@ -622,6 +630,7 @@ def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: 
                 "checksum": True,
                 "verify": True,
                 "verbose": False,
+                "queue_derive": queue_derive,
             }
             if metadata:
                 kwargs["metadata"] = metadata
@@ -922,17 +931,21 @@ def process_ia_item(
     if STOP_EVENT.is_set() or deadline_reached():
         hit_time_limit = True
 
-    # Upload SHA256SUMS.txt if we have any uploaded/verified files
+    # Upload SHA256SUMS.txt and brand thumbnail (__ia_thumb.jpg) if we have any uploaded/verified files
     if sha256_records and item_created:
         sums_path = tmp_root / f"{identifier}_SHA256SUMS.txt"
         try:
             lines = [f"{sha256_records[k]}  {k}\n" for k in sorted(sha256_records)]
             sums_path.write_text("".join(lines), encoding="utf-8")
+            tail_files = {"SHA256SUMS.txt": str(sums_path)}
+            if DEFAULT_BRAND_LOGO.exists():
+                tail_files["__ia_thumb.jpg"] = str(DEFAULT_BRAND_LOGO)
             ia_upload_with_retries(
                 session,
                 identifier,
-                {"SHA256SUMS.txt": str(sums_path)},
+                tail_files,
                 metadata=metadata if not exists else None,
+                queue_derive=False,
             )
         finally:
             if sums_path.exists():
