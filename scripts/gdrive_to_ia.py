@@ -375,9 +375,10 @@ def crawl_drive_folder(
     prefix_path: str = "",
     dedup_sha256: set[str] | None = None,
     allowed_extensions: set[str] | None = None,
+    exclude_folder_ids: set[str] | None = None,
 ) -> tuple[list[dict], dict]:
     """Recursively crawl a Drive folder (read-only), filtering junk/0-byte and deduplicating SHA-256."""
-    seen_folders = set()
+    seen_folders = set(exclude_folder_ids or ())
     if dedup_sha256 is None:
         dedup_sha256 = set()
     collected = []
@@ -916,6 +917,7 @@ def main():
     parser.add_argument("--plan-only", action="store_true", help="Crawl and print/save partition plan without uploading")
     parser.add_argument("--plan-out", default="", help="Optional path to write JSON partition plan")
     parser.add_argument("--report-out", default="", help="Optional path to write verification report JSON")
+    parser.add_argument("--exclude-folder-ids", default="", help="Comma-separated Drive folder IDs to skip")
     args = parser.parse_args()
 
     global DEADLINE_TS
@@ -925,7 +927,10 @@ def main():
     drive = create_gdrive_backend()
     print(f"Crawling Google Drive folder {args.folder_id} (read-only)...", flush=True)
     dedup_sha = set()
-    files, crawl_stats = crawl_drive_folder(drive, args.folder_id, dedup_sha256=dedup_sha)
+    excl_ids = {x.strip() for x in args.exclude_folder_ids.split(",") if x.strip()}
+    files, crawl_stats = crawl_drive_folder(
+        drive, args.folder_id, dedup_sha256=dedup_sha, exclude_folder_ids=excl_ids
+    )
     print(f"Crawl stats: {json.dumps(crawl_stats)}", flush=True)
 
     max_bytes = int(args.max_gb * 1024 * 1024 * 1024)

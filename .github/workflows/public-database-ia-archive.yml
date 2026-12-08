@@ -1,0 +1,183 @@
+name: Archive Public Database Categories to Internet Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      category:
+        description: 'Optional category filter (empty = all 26 categories)'
+        required: false
+        default: ''
+      workers:
+        description: 'Parallel streaming workers per category'
+        required: false
+        default: '3'
+      limit_minutes:
+        description: 'Stop cleanly before 6h GitHub limit (minutes)'
+        required: false
+        default: '315'
+      plan_only:
+        description: 'Crawl and generate partition plan only (no uploads)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - name: Build Public Database Category Matrix
+        id: build
+        env:
+          FILTER: ${{ github.event.inputs.category }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cats = [
+              {"name": "Agriculture", "folder_id": "1mg5_eBtAY52sljmzxuRLvjkLLSpPiSfj", "ia_prefix": "bd-public-db-agriculture", "exclude": ""},
+              {"name": "Agriculture and Environment", "folder_id": "1JhX9nukbwt0L50RBwrpCTnFtLCZoDL4V", "ia_prefix": "bd-public-db-agriculture-and-environment", "exclude": ""},
+              {"name": "Archive", "folder_id": "165t9giT69u30bS83iqGvrqlJnbf_5g_f", "ia_prefix": "bd-public-db-archive", "exclude": ""},
+              {"name": "Bangla AI", "folder_id": "14QFZEYN_saCgbHdi0TD8cLF1cewhoeTV", "ia_prefix": "bd-public-db-bangla-ai", "exclude": ""},
+              {"name": "Business and Economy", "folder_id": "1eto82oQGk33HPdAd9IgcgUkrYWxKGSG1", "ia_prefix": "bd-public-db-business-and-economy", "exclude": ""},
+              {"name": "Climate", "folder_id": "1APGyxu6m7lGogOduHYL-GJYbAxQScp1Q", "ia_prefix": "bd-public-db-climate", "exclude": ""},
+              {"name": "Culture and Society", "folder_id": "1ZU5kcIkgQzFF1TTc5rze4dILyXAqhIAZ", "ia_prefix": "bd-public-db-culture-and-society", "exclude": ""},
+              {"name": "Datasets", "folder_id": "1eo67pJCkrVCl_h6Sy5M3f_3YCeOtoctK", "ia_prefix": "bd-public-db-datasets", "exclude": ""},
+              {"name": "Demographics", "folder_id": "1JEZvCvXM9rk9nCgkKzGVolZuFwfp83vp", "ia_prefix": "bd-public-db-demographics", "exclude": ""},
+              {"name": "Documentation", "folder_id": "1M7j6l0o6AOcqY1hkRgBao5PmZnQhHzt5", "ia_prefix": "bd-public-db-documentation", "exclude": ""},
+              {"name": "Education", "folder_id": "1cKXG4WZUFHL6eqUbrrXxIDPWELzPPLY9", "ia_prefix": "bd-public-db-education", "exclude": ""},
+              {"name": "Elections", "folder_id": "11PWH6iLy0Uu02Q4TaMJdLmLHwl2iD4Xj", "ia_prefix": "bd-public-db-elections", "exclude": ""},
+              {"name": "Environment", "folder_id": "1_fDS4gVeRjohxGiDh7GahNXqxChq_A91", "ia_prefix": "bd-public-db-environment", "exclude": ""},
+              {"name": "Geography", "folder_id": "1oo_tHSf42JXy5NUVY2qxH6KctXOZhVj9", "ia_prefix": "bd-public-db-geography", "exclude": ""},
+              {"name": "Geography and Land", "folder_id": "14cfMfPEYz6_06rEJile1JILa_Hqgw2P5", "ia_prefix": "bd-public-db-geography-and-land", "exclude": ""},
+              {"name": "Governance", "folder_id": "1ap8F_PkF36jHPRRKjlIBu3C5FyCy8m_o", "ia_prefix": "bd-public-db-governance", "exclude": ""},
+              {"name": "Government and Law", "folder_id": "14F2aS_ssIkfeA2Zc4Erte-bs7HCSwlM2", "ia_prefix": "bd-public-db-government-and-law", "exclude": ""},
+              {"name": "Healthcare", "folder_id": "1xjCaubXZu0icTk5mewTYCYaakTxG0aJM", "ia_prefix": "bd-public-db-healthcare", "exclude": ""},
+              {"name": "Heritage", "folder_id": "1eeKWA4xVOgXHX5DuRorIjJL5JebFwvTH", "ia_prefix": "bd-public-db-heritage", "exclude": ""},
+              {"name": "Islamic", "folder_id": "1kEIaF9_YPBPyn6Gm_aB-MZUC2GCzvsda", "ia_prefix": "bd-public-db-islamic", "exclude": ""},
+              {"name": "Land (Khatians & Metadata)", "folder_id": "1hbpHQ-3DFp1AsSZr_ISKV4g59KeKGb5e", "ia_prefix": "bd-public-db-land-khatians", "exclude": "1sPrrrWXaAsWByTms7Kwcnq230QkZFW4u"},
+              {"name": "People", "folder_id": "1AVe04AM45oCydMC7WUcK8JWW7GWxJM2m", "ia_prefix": "bd-public-db-people", "exclude": ""},
+              {"name": "README and Index", "folder_id": "1YhVG1u2cWm9sekZQM0K45if5bBX_h4ti", "ia_prefix": "bd-public-db-readme-and-index", "exclude": ""},
+              {"name": "Scripts and Automation", "folder_id": "1BTLRyAhZOUICB34fVpTcdFbvRd8qR4II", "ia_prefix": "bd-public-db-scripts-and-automation", "exclude": ""},
+              {"name": "Transport", "folder_id": "1GAW17osH93Np0jRw7iVA523sjQKa5uDF", "ia_prefix": "bd-public-db-transport", "exclude": ""},
+              {"name": "Transport and Infrastructure", "folder_id": "1L8fsAnA6pMiCEf0L0O0Y2VSa8gBu7wI9", "ia_prefix": "bd-public-db-transport-and-infrastructure", "exclude": ""},
+          ]
+          flt = os.environ.get("FILTER", "").strip().lower()
+          if flt:
+              cats = [c for c in cats if c["name"].lower() == flt or c["ia_prefix"].lower() == flt]
+              if not cats:
+                  raise SystemExit(f"Unknown category filter: {flt}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(cats)}\n")
+          PY
+
+  archive:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        cat: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    concurrency:
+      group: public-db-ia-${{ matrix.cat.ia_prefix }}
+      cancel-in-progress: false
+    outputs:
+      elapsed: ${{ steps.run_archive.outputs.elapsed }}
+
+    steps:
+      - name: Check Required Secrets
+        env:
+          HAS_GDRIVE: ${{ secrets.GDRIVE_OAUTH_JSON != '' }}
+          HAS_IAS3_AK: ${{ secrets.IAS3_ACCESS_KEY != '' }}
+          HAS_IAS3_SK: ${{ secrets.IAS3_SECRET_KEY != '' }}
+        run: |
+          if [ "$HAS_GDRIVE" != "true" ] || [ "$HAS_IAS3_AK" != "true" ] || [ "$HAS_IAS3_SK" != "true" ]; then
+            echo "Missing required secrets (GDRIVE_OAUTH_JSON, IAS3_ACCESS_KEY, IAS3_SECRET_KEY)."
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: pip install --quiet internetarchive
+
+      - name: Stream Public Database Category to Internet Archive
+        id: run_archive
+        env:
+          GDRIVE_OAUTH_JSON: ${{ secrets.GDRIVE_OAUTH_JSON }}
+          IAS3_ACCESS_KEY: ${{ secrets.IAS3_ACCESS_KEY }}
+          IAS3_SECRET_KEY: ${{ secrets.IAS3_SECRET_KEY }}
+          FOLDER_ID: ${{ matrix.cat.folder_id }}
+          IA_PREFIX: ${{ matrix.cat.ia_prefix }}
+          CAT_NAME: ${{ matrix.cat.name }}
+          EXCLUDE_IDS: ${{ matrix.cat.exclude }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '3' }}
+          INPUT_LIMIT_MINUTES: ${{ github.event.inputs.limit_minutes || '315' }}
+          PLAN_ONLY: ${{ github.event.inputs.plan_only }}
+        run: |
+          START_TS=$(date +%s)
+          EXTRA_FLAGS=""
+          if [ "$PLAN_ONLY" = "true" ]; then
+            EXTRA_FLAGS="--plan-only"
+          fi
+          if [ -n "$EXCLUDE_IDS" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --exclude-folder-ids $EXCLUDE_IDS"
+          fi
+          python -u scripts/gdrive_to_ia.py \
+            --folder-id "$FOLDER_ID" \
+            --ia-prefix "$IA_PREFIX" \
+            --title-prefix "Bangladesh Biggest Public Database — $CAT_NAME" \
+            --subjects "Bangladesh,Public Database,Open Data,$CAT_NAME" \
+            --workers "$INPUT_WORKERS" \
+            --limit-minutes "$INPUT_LIMIT_MINUTES" \
+            --plan-out "/tmp/plan_${IA_PREFIX}.json" \
+            --report-out "/tmp/report_${IA_PREFIX}.json" \
+            $EXTRA_FLAGS
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - START_TS))
+          echo "elapsed=$ELAPSED" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Plan & Verification Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-db-ia-${{ matrix.cat.ia_prefix }}
+          path: |
+            /tmp/plan_*.json
+            /tmp/report_*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  chain:
+    needs: [archive]
+    if: always() && github.event.inputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MAX_ELAPSED: ${{ needs.archive.outputs.elapsed }}
+      CATEGORY: ${{ github.event.inputs.category }}
+    steps:
+      - name: Chain Next Run if Time-Capped
+        run: |
+          echo "Matrix finished (last elapsed: ${MAX_ELAPSED:-0}s)."
+          if [ "${MAX_ELAPSED:-0}" -ge 15000 ]; then
+            echo "Chaining next Public Database IA archive run..."
+            if [ -n "$CATEGORY" ]; then
+              gh workflow run public-database-ia-archive.yml -f category="$CATEGORY"
+            else
+              gh workflow run public-database-ia-archive.yml
+            fi
+          fi
