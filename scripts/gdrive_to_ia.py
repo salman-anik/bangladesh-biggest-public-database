@@ -606,7 +606,11 @@ def fetch_existing_ia_state(session, identifier: str) -> tuple[bool, dict[str, d
     return True, existing_files, existing_sha256
 
 
-def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: dict | None = None, retries: int = 5):
+class UnacceptableContentError(RuntimeError):
+    """Raised when Internet Archive permanently rejects a file (e.g. corrupted PDF)."""
+
+
+def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: dict | None = None, retries: int = 6):
     last_err = ""
     for attempt in range(retries):
         try:
@@ -614,7 +618,7 @@ def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: 
             kwargs = {
                 "files": files_map,
                 "retries": 3,
-                "retries_sleep": 10,
+                "retries_sleep": 15,
                 "checksum": True,
                 "verify": True,
                 "verbose": False,
@@ -624,11 +628,23 @@ def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: 
             responses = item.upload(**kwargs)
             for r in responses:
                 if hasattr(r, "status_code") and r.status_code not in (200, 201):
-                    raise RuntimeError(f"IA upload HTTP {r.status_code}: {getattr(r, 'text', '')}")
+                    txt = getattr(r, "text", "")
+                    if r.status_code == 400 and "unacceptable" in txt.lower():
+                        raise UnacceptableContentError(f"IA rejected content: {txt}")
+                    raise RuntimeError(f"IA upload HTTP {r.status_code}: {txt}")
             return
+        except UnacceptableContentError:
+            raise
         except Exception as exc:
             last_err = str(exc)
-            time.sleep(min(60, 5 * (attempt + 1)))
+            low = last_err.lower()
+            if "unacceptable" in low or "syntax error detected in pdf" in low:
+                raise UnacceptableContentError(last_err)
+            if any(k in low for k in ("accesskey_tasks_queued", "reduce your request rate", "appears to be spam", "503", "429")):
+                delay = min(240, 30 * (2 ** min(attempt, 3))) + random.uniform(1, 8)
+            else:
+                delay = min(60, 8 * (attempt + 1))
+            time.sleep(delay)
     raise RuntimeError(f"IA upload failed for {identifier}: {last_err}")
 
 
@@ -764,6 +780,7 @@ def process_ia_item(
     to_upload: list[dict] = []
     skipped_runtime_dup = 0
     failed_files = []
+    rejected_files = []
 
     for f in files:
         rpath = f["remote_path"]
@@ -786,68 +803,115 @@ def process_ia_item(
         flush=True,
     )
 
-    def handle_one(entry: dict):
-        nonlocal item_created, skipped_runtime_dup
-        if STOP_EVENT.is_set() or deadline_reached():
-            return "time_limit"
+    # Group into batches (<= 20 files and <= 150 MiB) to reduce IA S3 accesskey_tasks_queued pressure
+    batches: list[list[dict]] = []
+    cur_batch: list[dict] = []
+    cur_batch_bytes = 0
+    max_batch_bytes = 150 * 1024 * 1024
+    for entry in to_upload:
+        esize = int(entry.get("size") or 0)
+        if cur_batch and (len(cur_batch) >= 20 or cur_batch_bytes + esize > max_batch_bytes):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_batch_bytes = 0
+        cur_batch.append(entry)
+        cur_batch_bytes += esize
+    if cur_batch:
+        batches.append(cur_batch)
 
+    def download_one(entry: dict):
         rpath = entry["remote_path"]
         local_tmp = tmp_root / f"{identifier}_{entry['id']}_{Path(rpath).name}"
-        try:
-            dl_bytes, sha256_hex, md5_hex = drive.download_file_to_path(
-                entry["id"], local_tmp, mime_type=entry.get("mime_type", "")
-            )
-            if dl_bytes == 0:
-                print(f"  [SKIP 0-byte] {rpath}", flush=True)
-                return "zero_byte"
-
-            # Runtime SHA-256 deduplication for files where Drive didn't expose sha256Checksum
-            if not entry.get("sha256") and runtime_dedup_sha256 is not None:
-                with sha_lock:
-                    if sha256_hex in runtime_dedup_sha256:
-                        skipped_runtime_dup += 1
-                        print(f"  [SKIP dup SHA256] {rpath}", flush=True)
-                        return "dup_sha256"
-                    runtime_dedup_sha256.add(sha256_hex)
-
-            # Ensure item creation is serialized to avoid IA S3 creation races
-            with item_lock:
-                first_create = not item_created
-                if first_create:
-                    ia_upload_with_retries(session, identifier, {rpath: str(local_tmp)}, metadata=metadata)
-                    item_created = True
-            if not first_create:
-                ia_upload_with_retries(session, identifier, {rpath: str(local_tmp)}, metadata=None)
-
-            updated_entry = dict(entry)
-            updated_entry["size"] = dl_bytes
-            updated_entry["md5"] = md5_hex
-            updated_entry["sha256"] = sha256_hex
-            with sha_lock:
-                sha256_records[rpath] = sha256_hex
-                verified_expected.append(updated_entry)
-            print(f"  [OK] {rpath} ({dl_bytes / (1024**2):.2f} MiB, sha256={sha256_hex[:12]}...)", flush=True)
-            return "uploaded"
-        except Exception as exc:
-            print(f"  [FAIL] {rpath}: {exc}", flush=True)
-            with sha_lock:
-                failed_files.append({"file": rpath, "error": str(exc)})
-            return "failed"
-        finally:
-            if local_tmp.exists():
-                try:
-                    local_tmp.unlink()
-                except OSError:
-                    pass
+        dl_bytes, sha256_hex, md5_hex = drive.download_file_to_path(
+            entry["id"], local_tmp, mime_type=entry.get("mime_type", "")
+        )
+        return entry, local_tmp, dl_bytes, sha256_hex, md5_hex
 
     hit_time_limit = False
-    if to_upload:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = [pool.submit(handle_one, entry) for entry in to_upload]
-            for fut in as_completed(futures):
-                res = fut.result()
-                if res == "time_limit":
-                    hit_time_limit = True
+    for batch in batches:
+        if STOP_EVENT.is_set() or deadline_reached():
+            hit_time_limit = True
+            break
+
+        staged: list[tuple[dict, Path, int, str, str]] = []
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                futs = {pool.submit(download_one, e): e for e in batch}
+                for fut in as_completed(futs):
+                    entry = futs[fut]
+                    rpath = entry["remote_path"]
+                    try:
+                        ent, lpath, dl_bytes, sha256_hex, md5_hex = fut.result()
+                        if dl_bytes == 0:
+                            print(f"  [SKIP 0-byte] {rpath}", flush=True)
+                            lpath.unlink(missing_ok=True)
+                            continue
+                        if not ent.get("sha256") and runtime_dedup_sha256 is not None:
+                            with sha_lock:
+                                if sha256_hex in runtime_dedup_sha256:
+                                    skipped_runtime_dup += 1
+                                    print(f"  [SKIP dup SHA256] {rpath}", flush=True)
+                                    lpath.unlink(missing_ok=True)
+                                    continue
+                                runtime_dedup_sha256.add(sha256_hex)
+                        staged.append((ent, lpath, dl_bytes, sha256_hex, md5_hex))
+                    except Exception as exc:
+                        print(f"  [FAIL download] {rpath}: {exc}", flush=True)
+                        failed_files.append({"file": rpath, "error": str(exc)})
+
+            if not staged:
+                continue
+
+            files_map = {ent["remote_path"]: str(lpath) for ent, lpath, _, _, _ in staged}
+            meta_arg = metadata if not item_created else None
+            try:
+                ia_upload_with_retries(session, identifier, files_map, metadata=meta_arg)
+                item_created = True
+                for ent, _, dl_bytes, sha256_hex, md5_hex in staged:
+                    rpath = ent["remote_path"]
+                    upd = dict(ent)
+                    upd["size"] = dl_bytes
+                    upd["md5"] = md5_hex
+                    upd["sha256"] = sha256_hex
+                    sha256_records[rpath] = sha256_hex
+                    verified_expected.append(upd)
+                    print(f"  [OK] {rpath} ({dl_bytes / (1024**2):.2f} MiB, sha256={sha256_hex[:12]}...)", flush=True)
+            except UnacceptableContentError:
+                # Isolate corrupted file(s) by uploading this batch one-by-one
+                for ent, lpath, dl_bytes, sha256_hex, md5_hex in staged:
+                    rpath = ent["remote_path"]
+                    try:
+                        ia_upload_with_retries(
+                            session,
+                            identifier,
+                            {rpath: str(lpath)},
+                            metadata=(metadata if not item_created else None),
+                        )
+                        item_created = True
+                        upd = dict(ent)
+                        upd["size"] = dl_bytes
+                        upd["md5"] = md5_hex
+                        upd["sha256"] = sha256_hex
+                        sha256_records[rpath] = sha256_hex
+                        verified_expected.append(upd)
+                        print(f"  [OK] {rpath} ({dl_bytes / (1024**2):.2f} MiB)", flush=True)
+                    except UnacceptableContentError as uerr:
+                        print(f"  [REJECTED by IA] {rpath}: {uerr}", flush=True)
+                        rejected_files.append({"file": rpath, "error": str(uerr)})
+                    except Exception as exc:
+                        print(f"  [FAIL upload] {rpath}: {exc}", flush=True)
+                        failed_files.append({"file": rpath, "error": str(exc)})
+            except Exception as exc:
+                for ent, _, _, _, _ in staged:
+                    failed_files.append({"file": ent["remote_path"], "error": str(exc)})
+                print(f"  [FAIL batch] {len(staged)} files: {exc}", flush=True)
+        finally:
+            for _, lpath, _, _, _ in staged:
+                if lpath.exists():
+                    try:
+                        lpath.unlink()
+                    except OSError:
+                        pass
 
     if STOP_EVENT.is_set() or deadline_reached():
         hit_time_limit = True
@@ -876,12 +940,16 @@ def process_ia_item(
             "verified": False,
             "partial": hit_time_limit,
             "uploaded_or_resumed": len(verified_expected),
-            "expected_count": len(files) - skipped_runtime_dup,
+            "expected_count": len(files) - skipped_runtime_dup - len(rejected_files),
             "failed_files": failed_files[:25],
             "failed_count": len(failed_files),
+            "rejected_files": rejected_files[:25],
+            "rejected_count": len(rejected_files),
         }
 
     report = verify_ia_item(session, identifier, verified_expected, require_sha256sums=bool(sha256_records))
+    report["rejected_files"] = rejected_files[:25]
+    report["rejected_count"] = len(rejected_files)
     status_str = "VERIFIED" if report["verified"] else "VERIFY_FAILED"
     print(
         f"[{identifier}] Phase 5 {status_str}: {report['actual_count']}/{report['expected_count']} files, "

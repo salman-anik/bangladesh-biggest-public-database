@@ -10,7 +10,7 @@ on:
       workers:
         description: 'Parallel streaming workers per category'
         required: false
-        default: '3'
+        default: '2'
       limit_minutes:
         description: 'Stop cleanly before 6h GitHub limit (minutes)'
         required: false
@@ -81,6 +81,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         cat: ${{ fromJson(needs.prepare.outputs.matrix) }}
     concurrency:
