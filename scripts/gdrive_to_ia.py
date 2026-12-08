@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""Streaming Google Drive -> Internet Archive archiver (COPY ONLY, zero disk bloat).
+
+Crawls a Google Drive folder in read-only mode, excludes OS junk and 0-byte files,
+deduplicates exact SHA-256 matches, partitions into Internet Archive items capped at
+<= 950 files and <= 45 GiB, streams files through /tmp with on-the-fly SHA-256/MD5
+calculation, uploads via IAS3, uploads SHA256SUMS.txt, and verifies every item.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+DEFAULT_MAX_FILES = 950
+DEFAULT_MAX_BYTES = 45 * 1024 * 1024 * 1024  # 45 GiB
+
+JUNK_FILE_NAMES = {
+    "thumbs.db",
+    "desktop.ini",
+    ".ds_store",
+    "system volume information",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+}
+
+JUNK_FOLDER_NAMES = {
+    "system volume information",
+    "$recycle.bin",
+    ".trash",
+    "__macosx",
+}
+
+GOOGLE_EXPORT_MIME = {
+    "application/vnd.google-apps.document": ("application/pdf", ".pdf"),
+    "application/vnd.google-apps.spreadsheet": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xlsx",
+    ),
+    "application/vnd.google-apps.presentation": ("application/pdf", ".pdf"),
+    "application/vnd.google-apps.drawing": ("application/pdf", ".pdf"),
+}
+
+STOP_EVENT = threading.Event()
+DEADLINE_TS = None
+
+
+def deadline_reached() -> bool:
+    return DEADLINE_TS is not None and time.time() >= DEADLINE_TS
+
+
+def slugify(text: str, max_len: int = 72) -> str:
+    """Convert text to an Internet Archive-safe lowercase ASCII slug."""
+    norm = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii")
+    norm = norm.replace("'", "").replace("`", "")
+    slug = re.sub(r"[^a-z0-9]+", "-", norm.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug or "item"
+
+
+def sanitize_remote_path(rel_path: str) -> str:
+    """Sanitize a relative path for Internet Archive S3 keys while preserving Unicode and extensions."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p not in (".", "..")]
+    cleaned = []
+    for part in parts:
+        # Replace S3-problematic characters while keeping Bengali/Unicode letters
+        p = re.sub(r"[#?%\\<>:\"|*\x00-\x1f]", "_", part).strip()
+        if p:
+            cleaned.append(p)
+    return "/".join(cleaned) or "unnamed_file"
+
+
+def is_junk_file(name: str, size: int | None) -> bool:
+    low = (name or "").strip().lower()
+    if not low or low in JUNK_FILE_NAMES or low.startswith("._"):
+        return True
+    if size is not None and int(size) == 0:
+        return True
+    return False
+
+
+def is_junk_folder(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return not low or low in JUNK_FOLDER_NAMES
+
+
+def is_daily_quota_error(text: str) -> bool:
+    low = (text or "").lower()
+    return "uploadlimitexceeded" in low or "daily limit" in low
+
+
+class GdriveRestBackend:
+    """Read-only Google Drive v3 REST backend using GDRIVE_OAUTH_JSON or token env vars."""
+
+    def __init__(self, client_id=None, client_secret=None, refresh_token=None, access_token=None, token_file=None):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.refresh_token = refresh_token
+        self._access_token = access_token
+        self._token_file = Path(token_file) if token_file else None
+        self._expires_at = time.time() + (3000 if access_token else 0)
+        self._token_lock = threading.Lock()
+
+    def _get_token(self, force_refresh: bool = False) -> str:
+        with self._token_lock:
+            now = time.time()
+            if not force_refresh and self._access_token and now < self._expires_at - 120:
+                return self._access_token
+            if self._token_file and self._token_file.exists():
+                raw = self._token_file.read_text(encoding="utf-8").strip()
+                if raw.startswith("{"):
+                    data = json.loads(raw)
+                    if data.get("access_token") and not force_refresh:
+                        self._access_token = data["access_token"]
+                        self._expires_at = now + int(data.get("expires_in", 1800))
+                        return self._access_token
+                elif raw:
+                    self._access_token = raw
+                    self._expires_at = now + 900
+                    return self._access_token
+            if not (self.refresh_token and self.client_id and self.client_secret):
+                if self._access_token:
+                    return self._access_token
+                raise RuntimeError("Missing OAuth credentials (refresh_token/client_id/client_secret or access_token).")
+            body = urllib.parse.urlencode(
+                {
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "refresh_token": self.refresh_token,
+                    "grant_type": "refresh_token",
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://oauth2.googleapis.com/token",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                tok = json.loads(resp.read().decode("utf-8"))
+            self._access_token = tok["access_token"]
+            self._expires_at = now + int(tok.get("expires_in", 3600))
+            return self._access_token
+
+    def _backoff_sleep(self, attempt: int, status_code: int | None = None, err_text: str = ""):
+        low = (err_text or "").lower()
+        is_rl = status_code in (403, 429) and ("ratelimitexceeded" in low or "quota" in low or status_code == 429)
+        if is_rl:
+            delay = min(68.0, (8.0 * (2 ** min(attempt, 3))) + random.uniform(0.5, 4.0))
+        else:
+            delay = min(25.0, 2.0 * (attempt + 1))
+        time.sleep(delay)
+
+    def _api_request(self, url: str, retries: int = 7, timeout: int = 60):
+        last_err = ""
+        for attempt in range(retries):
+            if STOP_EVENT.is_set():
+                break
+            token = self._get_token(force_refresh=(attempt > 0 and "401" in last_err))
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8") if resp.length != 0 else "{}"
+                    return json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                last_err = f"HTTP {exc.code}: {err_body}"
+                if is_daily_quota_error(last_err):
+                    STOP_EVENT.set()
+                    raise RuntimeError(f"DAILY_QUOTA_HIT: {last_err}")
+                if exc.code == 401:
+                    self._get_token(force_refresh=True)
+                elif exc.code not in (403, 429, 500, 502, 503, 504):
+                    raise RuntimeError(last_err)
+                self._backoff_sleep(attempt, exc.code, last_err)
+            except Exception as exc:
+                last_err = str(exc)
+                self._backoff_sleep(attempt)
+        raise RuntimeError(last_err)
+
+    def list_children_detailed(self, folder_id: str) -> list[dict]:
+        items = []
+        page_token = None
+        while True:
+            params = {
+                "q": f"'{folder_id}' in parents and trashed = false",
+                "fields": "nextPageToken, files(id, name, mimeType, size, sha256Checksum, md5Checksum, shortcutDetails)",
+                "pageSize": "1000",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+            res = self._api_request(url)
+            items.extend(res.get("files", []))
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+        return items
+
+    def get_file_metadata(self, file_id: str) -> dict:
+        params = {
+            "fields": "id, name, mimeType, size, sha256Checksum, md5Checksum",
+            "supportsAllDrives": "true",
+        }
+        url = f"https://www.googleapis.com/drive/v3/files/{file_id}?" + urllib.parse.urlencode(params)
+        return self._api_request(url)
+
+    def download_file_to_path(
+        self, file_id: str, dest_path: Path, mime_type: str = "", retries: int = 6
+    ) -> tuple[int, str, str]:
+        """Stream file from Google Drive to dest_path, returning (bytes_written, sha256_hex, md5_hex)."""
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if mime_type in GOOGLE_EXPORT_MIME:
+            export_mime, _ = GOOGLE_EXPORT_MIME[mime_type]
+            url = (
+                f"https://www.googleapis.com/drive/v3/files/{file_id}/export?"
+                + urllib.parse.urlencode({"mimeType": export_mime})
+            )
+        else:
+            url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
+
+        last_err = ""
+        for attempt in range(retries):
+            if STOP_EVENT.is_set():
+                raise RuntimeError("Stopped before download.")
+            token = self._get_token(force_refresh=(attempt > 0 and "401" in last_err))
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"},
+                method="GET",
+            )
+            try:
+                sha256_h = hashlib.sha256()
+                md5_h = hashlib.md5()
+                total_bytes = 0
+                with urllib.request.urlopen(req, timeout=300) as resp, open(dest_path, "wb") as out_f:
+                    while True:
+                        chunk = resp.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        sha256_h.update(chunk)
+                        md5_h.update(chunk)
+                        total_bytes += len(chunk)
+                return total_bytes, sha256_h.hexdigest(), md5_h.hexdigest()
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                last_err = f"HTTP {exc.code}: {err_body}"
+                if exc.code == 401:
+                    self._get_token(force_refresh=True)
+                elif exc.code not in (403, 429, 500, 502, 503, 504):
+                    raise RuntimeError(last_err)
+                self._backoff_sleep(attempt, exc.code, last_err)
+            except Exception as exc:
+                last_err = str(exc)
+                self._backoff_sleep(attempt)
+        raise RuntimeError(f"Download failed for {file_id}: {last_err}")
+
+
+class GdriveCliBackend:
+    """Fallback read-only backend wrapping local `gdrive readonly` CLI."""
+
+    def __init__(self, gdrive_bin: str):
+        self.gdrive_bin = gdrive_bin
+
+    def _run(self, args: list[str], retries: int = 5) -> str:
+        last_err = ""
+        for attempt in range(retries):
+            p = subprocess.run([self.gdrive_bin] + args, capture_output=True, text=True, encoding="utf-8")
+            if p.returncode == 0:
+                return p.stdout.strip()
+            last_err = ((p.stderr or "") + "\n" + (p.stdout or "")).strip()
+            time.sleep(min(30, 3 * (attempt + 1)))
+        raise RuntimeError(last_err)
+
+    def list_children_detailed(self, folder_id: str) -> list[dict]:
+        out = self._run(["readonly", "ls", folder_id, "--max", "0", "--json"])
+        return json.loads(out) if out else []
+
+    def get_file_metadata(self, file_id: str) -> dict:
+        out = self._run(["readonly", "info", file_id, "--json"])
+        return json.loads(out) if out else {}
+
+    def download_file_to_path(
+        self, file_id: str, dest_path: Path, mime_type: str = "", retries: int = 4
+    ) -> tuple[int, str, str]:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = dest_path.parent / f"_dl_{file_id}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._run(["readonly", "download", file_id, "--destination", str(tmp_dir), "--overwrite"], retries=retries)
+            downloaded = next(tmp_dir.iterdir(), None)
+            if not downloaded or not downloaded.is_file():
+                raise RuntimeError(f"gdrive download produced no file for {file_id}")
+            shutil.move(str(downloaded), str(dest_path))
+            sha256_h = hashlib.sha256()
+            md5_h = hashlib.md5()
+            total_bytes = 0
+            with open(dest_path, "rb") as f:
+                while True:
+                    chunk = f.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    sha256_h.update(chunk)
+                    md5_h.update(chunk)
+                    total_bytes += len(chunk)
+            return total_bytes, sha256_h.hexdigest(), md5_h.hexdigest()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def create_gdrive_backend():
+    oauth_raw = os.environ.get("GDRIVE_OAUTH_JSON", "").strip()
+    if oauth_raw:
+        cfg = json.loads(oauth_raw) if oauth_raw.startswith("{") else json.loads(Path(oauth_raw).read_text(encoding="utf-8"))
+        for wrapper in ("installed", "web"):
+            if wrapper in cfg:
+                inner = cfg[wrapper]
+                cfg.setdefault("client_id", inner.get("client_id"))
+                cfg.setdefault("client_secret", inner.get("client_secret"))
+        return GdriveRestBackend(
+            client_id=cfg.get("client_id"),
+            client_secret=cfg.get("client_secret"),
+            refresh_token=cfg.get("refresh_token"),
+            access_token=cfg.get("access_token"),
+        )
+
+    if os.environ.get("GDRIVE_REFRESH_TOKEN") and os.environ.get("GDRIVE_CLIENT_ID") and os.environ.get("GDRIVE_CLIENT_SECRET"):
+        return GdriveRestBackend(
+            client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
+            client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
+            refresh_token=os.environ["GDRIVE_REFRESH_TOKEN"].strip(),
+        )
+
+    if os.environ.get("GDRIVE_TOKEN_FILE") or os.environ.get("GDRIVE_ACCESS_TOKEN"):
+        return GdriveRestBackend(
+            access_token=os.environ.get("GDRIVE_ACCESS_TOKEN", "").strip() or None,
+            token_file=os.environ.get("GDRIVE_TOKEN_FILE", "").strip() or None,
+        )
+
+    exe = shutil.which("gdrive")
+    if not exe:
+        raise RuntimeError("No GDRIVE_OAUTH_JSON/token env var set and `gdrive` CLI not found in PATH.")
+    return GdriveCliBackend(exe)
+
+
+def crawl_drive_folder(
+    drive,
+    root_folder_id: str,
+    prefix_path: str = "",
+    dedup_sha256: set[str] | None = None,
+    allowed_extensions: set[str] | None = None,
+) -> tuple[list[dict], dict]:
+    """Recursively crawl a Drive folder (read-only), filtering junk/0-byte and deduplicating SHA-256."""
+    seen_folders = set()
+    if dedup_sha256 is None:
+        dedup_sha256 = set()
+    collected = []
+    stats = {
+        "folders_visited": 0,
+        "raw_files": 0,
+        "skipped_junk": 0,
+        "skipped_zero_byte": 0,
+        "skipped_duplicate_sha256": 0,
+        "skipped_shortcut_folder": 0,
+        "unique_files": 0,
+        "unique_bytes": 0,
+    }
+
+    stack = [(root_folder_id, prefix_path)]
+    while stack:
+        folder_id, rel_dir = stack.pop()
+        if folder_id in seen_folders:
+            continue
+        seen_folders.add(folder_id)
+        stats["folders_visited"] += 1
+
+        children = drive.list_children_detailed(folder_id)
+        # Sort deterministically so crawl order is reproducible
+        children.sort(key=lambda x: ((x.get("name") or "").lower(), x.get("id") or ""))
+
+        subfolders = []
+        for item in children:
+            name = item.get("name") or ""
+            mime = item.get("mimeType") or ""
+            item_id = item.get("id") or ""
+
+            if mime == "application/vnd.google-apps.folder":
+                if not is_junk_folder(name):
+                    next_rel = f"{rel_dir}/{name}" if rel_dir else name
+                    subfolders.append((item_id, next_rel))
+                continue
+
+            if mime == "application/vnd.google-apps.shortcut":
+                sc = item.get("shortcutDetails") or {}
+                target_mime = sc.get("targetMimeType") or ""
+                target_id = sc.get("targetId") or ""
+                if target_mime == "application/vnd.google-apps.folder" or not target_id:
+                    stats["skipped_shortcut_folder"] += 1
+                    continue
+                item = drive.get_file_metadata(target_id)
+                item_id = item.get("id") or target_id
+                mime = item.get("mimeType") or target_mime
+
+            stats["raw_files"] += 1
+
+            # Handle Google Docs/Sheets/Slides export extension
+            out_name = name
+            if mime in GOOGLE_EXPORT_MIME:
+                _, ext = GOOGLE_EXPORT_MIME[mime]
+                if not out_name.lower().endswith(ext):
+                    out_name = f"{out_name}{ext}"
+
+            raw_size = item.get("size")
+            size = int(raw_size) if raw_size is not None else None
+
+            if is_junk_file(out_name, None):
+                stats["skipped_junk"] += 1
+                continue
+            if size is not None and size == 0:
+                stats["skipped_zero_byte"] += 1
+                continue
+
+            if allowed_extensions is not None:
+                ext = Path(out_name).suffix.lower()
+                if ext and ext not in allowed_extensions:
+                    # Keep non-matching files out only if caller explicitly restricted extensions
+                    pass
+
+            sha256 = (item.get("sha256Checksum") or "").strip().lower()
+            md5 = (item.get("md5Checksum") or "").strip().lower()
+            if sha256:
+                if sha256 in dedup_sha256:
+                    stats["skipped_duplicate_sha256"] += 1
+                    continue
+                dedup_sha256.add(sha256)
+
+            rel_path = f"{rel_dir}/{out_name}" if rel_dir else out_name
+            collected.append(
+                {
+                    "id": item_id,
+                    "name": out_name,
+                    "rel_path": rel_path,
+                    "mime_type": mime,
+                    "size": size or 0,
+                    "sha256": sha256,
+                    "md5": md5,
+                }
+            )
+            stats["unique_files"] += 1
+            stats["unique_bytes"] += size or 0
+
+        # Push in reverse so pop() visits alphabetically
+        for sf in reversed(subfolders):
+            stack.append(sf)
+
+    collected.sort(key=lambda f: (f["rel_path"].lower(), f["id"]))
+    return collected, stats
+
+
+def assign_unique_remote_paths(files: list[dict]) -> list[dict]:
+    """Ensure every file in a single IA item has a unique, S3-safe remote_path."""
+    used = set()
+    result = []
+    for f in files:
+        rpath = sanitize_remote_path(f["rel_path"])
+        if rpath.lower() in used:
+            p = Path(rpath)
+            rpath = str(p.with_name(f"{p.stem}__{f['id'][:6]}{p.suffix}")).replace("\\", "/")
+        used.add(rpath.lower())
+        entry = dict(f)
+        entry["remote_path"] = rpath
+        result.append(entry)
+    return result
+
+
+def partition_files(
+    files: list[dict],
+    ia_prefix: str,
+    title_prefix: str,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> list[dict]:
+    """Deterministically partition sorted files into IA items <= max_files and <= max_bytes."""
+    if not files:
+        return []
+
+    sorted_files = sorted(files, key=lambda f: (f["rel_path"].lower(), f["id"]))
+    buckets = []
+    cur_bucket = []
+    cur_bytes = 0
+
+    for f in sorted_files:
+        fsize = int(f.get("size") or 0)
+        if cur_bucket and (len(cur_bucket) + 1 > max_files or cur_bytes + fsize > max_bytes):
+            buckets.append(cur_bucket)
+            cur_bucket = []
+            cur_bytes = 0
+        cur_bucket.append(f)
+        cur_bytes += fsize
+    if cur_bucket:
+        buckets.append(cur_bucket)
+
+    total_parts = len(buckets)
+    items = []
+    for idx, bucket in enumerate(buckets, start=1):
+        if total_parts == 1:
+            ident = slugify(ia_prefix, max_len=80)
+            title = title_prefix
+        else:
+            suffix = f"-part{idx:02d}"
+            ident = f"{slugify(ia_prefix, max_len=80 - len(suffix))}{suffix}"
+            title = f"{title_prefix} (Part {idx:02d}/{total_parts:02d})"
+        item_files = assign_unique_remote_paths(bucket)
+        items.append(
+            {
+                "identifier": ident,
+                "title": title,
+                "part": idx,
+                "total_parts": total_parts,
+                "file_count": len(item_files),
+                "total_bytes": sum(int(x.get("size") or 0) for x in item_files),
+                "files": item_files,
+            }
+        )
+    return items
+
+
+def get_ia_session():
+    import internetarchive as ia
+
+    access = os.environ.get("IAS3_ACCESS_KEY", "").strip()
+    secret = os.environ.get("IAS3_SECRET_KEY", "").strip()
+    if not access or not secret:
+        raise RuntimeError("IAS3_ACCESS_KEY and IAS3_SECRET_KEY environment variables are required.")
+    return ia.get_session(config={"s3": {"access": access, "secret": secret}})
+
+
+def fetch_existing_ia_state(session, identifier: str) -> tuple[bool, dict[str, dict], dict[str, str]]:
+    """Fetch existing files and any existing SHA256SUMS.txt from an Internet Archive item."""
+    item = session.get_item(identifier)
+    if not item.exists:
+        return False, {}, {}
+
+    existing_files = {}
+    for f in item.files:
+        name = f.get("name")
+        if not name:
+            continue
+        existing_files[name] = {
+            "size": int(f["size"]) if f.get("size") is not None else -1,
+            "md5": (f.get("md5") or "").strip().lower(),
+            "sha1": (f.get("sha1") or "").strip().lower(),
+        }
+
+    existing_sha256 = {}
+    if "SHA256SUMS.txt" in existing_files:
+        try:
+            url = f"https://archive.org/download/{identifier}/SHA256SUMS.txt"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                for line in resp.read().decode("utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if "  " in line:
+                        digest, rpath = line.split("  ", 1)
+                        existing_sha256[rpath] = digest.strip().lower()
+        except Exception:
+            pass
+
+    return True, existing_files, existing_sha256
+
+
+def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: dict | None = None, retries: int = 5):
+    last_err = ""
+    for attempt in range(retries):
+        try:
+            item = session.get_item(identifier)
+            kwargs = {
+                "files": files_map,
+                "retries": 3,
+                "retries_sleep": 10,
+                "checksum": True,
+                "verify": True,
+                "verbose": False,
+            }
+            if metadata:
+                kwargs["metadata"] = metadata
+            responses = item.upload(**kwargs)
+            for r in responses:
+                if hasattr(r, "status_code") and r.status_code not in (200, 201):
+                    raise RuntimeError(f"IA upload HTTP {r.status_code}: {getattr(r, 'text', '')}")
+            return
+        except Exception as exc:
+            last_err = str(exc)
+            time.sleep(min(60, 5 * (attempt + 1)))
+    raise RuntimeError(f"IA upload failed for {identifier}: {last_err}")
+
+
+def check_public_url(identifier: str, retries: int = 4) -> int:
+    url = f"https://archive.org/details/{identifier}"
+    last_code = 0
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="HEAD")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                last_code = resp.status
+                if last_code == 200:
+                    return 200
+        except urllib.error.HTTPError as exc:
+            last_code = exc.code
+            if last_code == 405:
+                # Fallback to GET if HEAD not allowed
+                try:
+                    req2 = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+                    with urllib.request.urlopen(req2, timeout=30) as resp2:
+                        last_code = resp2.status
+                        if last_code == 200:
+                            return 200
+                except urllib.error.HTTPError as exc2:
+                    last_code = exc2.code
+        except Exception:
+            pass
+        time.sleep(5 * (attempt + 1))
+    return last_code
+
+
+def verify_ia_item(session, identifier: str, expected_files: list[dict], require_sha256sums: bool = True) -> dict:
+    """Phase 5 verification: check file count, sizes, MD5s, SHA256SUMS.txt, and HTTP 200 public URL."""
+    missing = []
+    mismatched = []
+    errors = []
+    actual_files = {}
+
+    for attempt in range(4):
+        item = session.get_item(identifier)
+        if item.exists:
+            actual_files = {
+                f["name"]: {
+                    "size": int(f["size"]) if f.get("size") is not None else -1,
+                    "md5": (f.get("md5") or "").strip().lower(),
+                }
+                for f in item.files
+                if f.get("name")
+            }
+            # Check if all expected files are visible yet
+            not_yet = [e["remote_path"] for e in expected_files if e["remote_path"] not in actual_files]
+            if not not_yet and (not require_sha256sums or "SHA256SUMS.txt" in actual_files):
+                break
+        time.sleep(8)
+
+    if not actual_files:
+        errors.append("Item does not exist or has no files on Internet Archive.")
+
+    for exp in expected_files:
+        rpath = exp["remote_path"]
+        if rpath not in actual_files:
+            missing.append(rpath)
+            continue
+        act = actual_files[rpath]
+        exp_size = int(exp.get("size") or 0)
+        if exp_size > 0 and act["size"] != exp_size:
+            mismatched.append({"file": rpath, "reason": f"size {act['size']} != {exp_size}"})
+        exp_md5 = (exp.get("md5") or "").strip().lower()
+        if exp_md5 and act["md5"] and act["md5"] != exp_md5:
+            mismatched.append({"file": rpath, "reason": f"md5 {act['md5']} != {exp_md5}"})
+
+    if require_sha256sums and "SHA256SUMS.txt" not in actual_files:
+        missing.append("SHA256SUMS.txt")
+
+    http_status = check_public_url(identifier)
+    if http_status != 200:
+        errors.append(f"Public URL returned HTTP {http_status}")
+
+    verified = (
+        len(missing) == 0
+        and len(mismatched) == 0
+        and len(errors) == 0
+        and http_status == 200
+    )
+
+    return {
+        "identifier": identifier,
+        "url": f"https://archive.org/details/{identifier}",
+        "verified": verified,
+        "expected_count": len(expected_files),
+        "actual_count": sum(1 for e in expected_files if e["remote_path"] in actual_files),
+        "total_bytes": sum(int(e.get("size") or 0) for e in expected_files),
+        "http_status": http_status,
+        "missing_files": missing[:25],
+        "missing_count": len(missing),
+        "mismatched_files": mismatched[:25],
+        "mismatched_count": len(mismatched),
+        "errors": errors,
+    }
+
+
+def process_ia_item(
+    drive,
+    session,
+    item_plan: dict,
+    metadata: dict,
+    workers: int = 3,
+    tmp_root: Path | None = None,
+    runtime_dedup_sha256: set[str] | None = None,
+) -> tuple[bool, dict]:
+    """Stream all files in a single partitioned IA item from Drive -> /tmp -> IA, then verify."""
+    identifier = item_plan["identifier"]
+    files = item_plan["files"]
+    if tmp_root is None:
+        tmp_root = Path(tempfile.gettempdir()) / f"ia_stream_{os.getpid()}"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
+    print(
+        f"\n=== Processing IA Item: {identifier} ({len(files)} files, "
+        f"{item_plan['total_bytes'] / (1024**3):.2f} GiB) ===",
+        flush=True,
+    )
+
+    exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
+    item_lock = threading.Lock()
+    sha_lock = threading.Lock()
+    item_created = exists
+
+    sha256_records: dict[str, str] = {}
+    verified_expected: list[dict] = []
+    to_upload: list[dict] = []
+    skipped_runtime_dup = 0
+    failed_files = []
+
+    for f in files:
+        rpath = f["remote_path"]
+        fsize = int(f.get("size") or 0)
+        fmd5 = (f.get("md5") or "").strip().lower()
+        fsha = (f.get("sha256") or "").strip().lower() or existing_sha256.get(rpath, "")
+
+        if rpath in existing_files:
+            act = existing_files[rpath]
+            size_ok = (fsize == 0) or (act["size"] == fsize)
+            md5_ok = (not fmd5) or (not act["md5"]) or (act["md5"] == fmd5)
+            if size_ok and md5_ok and fsha:
+                sha256_records[rpath] = fsha
+                verified_expected.append(f)
+                continue
+        to_upload.append(f)
+
+    print(
+        f"[{identifier}] Resume check: {len(verified_expected)} already on IA, {len(to_upload)} to stream.",
+        flush=True,
+    )
+
+    def handle_one(entry: dict):
+        nonlocal item_created, skipped_runtime_dup
+        if STOP_EVENT.is_set() or deadline_reached():
+            return "time_limit"
+
+        rpath = entry["remote_path"]
+        local_tmp = tmp_root / f"{identifier}_{entry['id']}_{Path(rpath).name}"
+        try:
+            dl_bytes, sha256_hex, md5_hex = drive.download_file_to_path(
+                entry["id"], local_tmp, mime_type=entry.get("mime_type", "")
+            )
+            if dl_bytes == 0:
+                print(f"  [SKIP 0-byte] {rpath}", flush=True)
+                return "zero_byte"
+
+            # Runtime SHA-256 deduplication for files where Drive didn't expose sha256Checksum
+            if not entry.get("sha256") and runtime_dedup_sha256 is not None:
+                with sha_lock:
+                    if sha256_hex in runtime_dedup_sha256:
+                        skipped_runtime_dup += 1
+                        print(f"  [SKIP dup SHA256] {rpath}", flush=True)
+                        return "dup_sha256"
+                    runtime_dedup_sha256.add(sha256_hex)
+
+            # Ensure item creation is serialized to avoid IA S3 creation races
+            with item_lock:
+                first_create = not item_created
+                if first_create:
+                    ia_upload_with_retries(session, identifier, {rpath: str(local_tmp)}, metadata=metadata)
+                    item_created = True
+            if not first_create:
+                ia_upload_with_retries(session, identifier, {rpath: str(local_tmp)}, metadata=None)
+
+            updated_entry = dict(entry)
+            updated_entry["size"] = dl_bytes
+            updated_entry["md5"] = md5_hex
+            updated_entry["sha256"] = sha256_hex
+            with sha_lock:
+                sha256_records[rpath] = sha256_hex
+                verified_expected.append(updated_entry)
+            print(f"  [OK] {rpath} ({dl_bytes / (1024**2):.2f} MiB, sha256={sha256_hex[:12]}...)", flush=True)
+            return "uploaded"
+        except Exception as exc:
+            print(f"  [FAIL] {rpath}: {exc}", flush=True)
+            with sha_lock:
+                failed_files.append({"file": rpath, "error": str(exc)})
+            return "failed"
+        finally:
+            if local_tmp.exists():
+                try:
+                    local_tmp.unlink()
+                except OSError:
+                    pass
+
+    hit_time_limit = False
+    if to_upload:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = [pool.submit(handle_one, entry) for entry in to_upload]
+            for fut in as_completed(futures):
+                res = fut.result()
+                if res == "time_limit":
+                    hit_time_limit = True
+
+    if STOP_EVENT.is_set() or deadline_reached():
+        hit_time_limit = True
+
+    # Upload SHA256SUMS.txt if we have any uploaded/verified files
+    if sha256_records and item_created:
+        sums_path = tmp_root / f"{identifier}_SHA256SUMS.txt"
+        try:
+            lines = [f"{sha256_records[k]}  {k}\n" for k in sorted(sha256_records)]
+            sums_path.write_text("".join(lines), encoding="utf-8")
+            ia_upload_with_retries(
+                session,
+                identifier,
+                {"SHA256SUMS.txt": str(sums_path)},
+                metadata=metadata if not exists else None,
+            )
+        finally:
+            if sums_path.exists():
+                sums_path.unlink(missing_ok=True)
+
+    # Phase 5 verification (only full pass if not time-limited and no failed files)
+    if hit_time_limit or failed_files:
+        return False, {
+            "identifier": identifier,
+            "url": f"https://archive.org/details/{identifier}",
+            "verified": False,
+            "partial": hit_time_limit,
+            "uploaded_or_resumed": len(verified_expected),
+            "expected_count": len(files) - skipped_runtime_dup,
+            "failed_files": failed_files[:25],
+            "failed_count": len(failed_files),
+        }
+
+    report = verify_ia_item(session, identifier, verified_expected, require_sha256sums=bool(sha256_records))
+    status_str = "VERIFIED" if report["verified"] else "VERIFY_FAILED"
+    print(
+        f"[{identifier}] Phase 5 {status_str}: {report['actual_count']}/{report['expected_count']} files, "
+        f"HTTP {report['http_status']}, url={report['url']}",
+        flush=True,
+    )
+    return report["verified"], report
+
+
+def write_step_summary(title: str, reports: list[dict], partial: bool):
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    lines = [
+        f"## {title}",
+        "",
+        f"- **Run status:** {'Partial (time-capped, will resume)' if partial else 'Complete'}",
+        f"- **Items processed:** {len(reports)}",
+        "",
+        "| Identifier | Files | Size (GiB) | HTTP | Verified | URL |",
+        "|---|---:|---:|---:|:---:|---|",
+    ]
+    for r in reports:
+        gb = r.get("total_bytes", 0) / (1024**3)
+        cnt = f"{r.get('actual_count', r.get('uploaded_or_resumed', 0))}/{r.get('expected_count', 0)}"
+        ok = "✅" if r.get("verified") else ("⏳" if r.get("partial") else "❌")
+        lines.append(f"| `{r['identifier']}` | {cnt} | {gb:.2f} | {r.get('http_status', '-')} | {ok} | {r['url']} |")
+    md = "\n".join(lines) + "\n"
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(md)
+    print("\n" + md, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Archive any Google Drive folder to Internet Archive (copy-only).")
+    parser.add_argument("--folder-id", required=True, help="Google Drive root folder ID")
+    parser.add_argument("--ia-prefix", required=True, help="Internet Archive identifier prefix")
+    parser.add_argument("--title-prefix", required=True, help="Internet Archive item title prefix")
+    parser.add_argument("--subjects", default="Bangladesh,Public Database", help="Comma-separated IA subjects")
+    parser.add_argument("--description", default="", help="Optional IA description")
+    parser.add_argument("--mediatype", default="texts", help="IA mediatype (default: texts)")
+    parser.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES)
+    parser.add_argument("--max-gb", type=float, default=45.0)
+    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--limit-minutes", type=int, default=315)
+    parser.add_argument("--plan-only", action="store_true", help="Crawl and print/save partition plan without uploading")
+    parser.add_argument("--plan-out", default="", help="Optional path to write JSON partition plan")
+    parser.add_argument("--report-out", default="", help="Optional path to write verification report JSON")
+    args = parser.parse_args()
+
+    global DEADLINE_TS
+    if args.limit_minutes > 0:
+        DEADLINE_TS = time.time() + (args.limit_minutes * 60)
+
+    drive = create_gdrive_backend()
+    print(f"Crawling Google Drive folder {args.folder_id} (read-only)...", flush=True)
+    dedup_sha = set()
+    files, crawl_stats = crawl_drive_folder(drive, args.folder_id, dedup_sha256=dedup_sha)
+    print(f"Crawl stats: {json.dumps(crawl_stats)}", flush=True)
+
+    max_bytes = int(args.max_gb * 1024 * 1024 * 1024)
+    plan = partition_files(files, args.ia_prefix, args.title_prefix, max_files=args.max_files, max_bytes=max_bytes)
+    print(f"Partitioned into {len(plan)} Internet Archive item(s).", flush=True)
+
+    if args.plan_out:
+        Path(args.plan_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.plan_out).write_text(
+            json.dumps({"crawl_stats": crawl_stats, "items": plan}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    if args.plan_only:
+        for p in plan:
+            print(f"  - {p['identifier']}: {p['file_count']} files, {p['total_bytes']/(1024**3):.2f} GiB", flush=True)
+        return
+
+    session = get_ia_session()
+    subjects = [s.strip() for s in args.subjects.split(",") if s.strip()]
+    base_desc = args.description or (
+        f"Public archive mirrored from Google Drive folder {args.folder_id}. "
+        f"Source repository: https://github.com/salman-anik/Bangladesh-Biggest-Public-Database"
+    )
+
+    reports = []
+    any_failed = False
+    hit_time_limit = False
+
+    for item_plan in plan:
+        if STOP_EVENT.is_set() or deadline_reached():
+            hit_time_limit = True
+            break
+        metadata = {
+            "mediatype": args.mediatype,
+            "title": item_plan["title"],
+            "creator": "Bangladesh Biggest Public Database",
+            "subject": subjects,
+            "description": base_desc,
+        }
+        ok, rep = process_ia_item(
+            drive,
+            session,
+            item_plan,
+            metadata=metadata,
+            workers=args.workers,
+            runtime_dedup_sha256=dedup_sha,
+        )
+        reports.append(rep)
+        if rep.get("partial"):
+            hit_time_limit = True
+            break
+        if not ok:
+            any_failed = True
+
+    if args.report_out:
+        Path(args.report_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report_out).write_text(json.dumps(reports, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    write_step_summary(args.title_prefix, reports, hit_time_limit)
+
+    if any_failed and not hit_time_limit:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
