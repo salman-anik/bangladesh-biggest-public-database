@@ -45,9 +45,10 @@ MOUZAMAP_RE = re.compile(
 
 
 def clean_mouza_filename(name: str) -> str:
-    """Strip third-party mouzamap.* domain tags from map filenames while preserving extension."""
+    """Strip third-party mouzamap.* domain tags and _result suffixes from map filenames."""
     p = Path(name)
     stem = MOUZAMAP_RE.sub("", p.stem)
+    stem = re.sub(r"(?:_result)+$", "", stem, flags=re.IGNORECASE)
     stem = re.sub(r"[\s\-–—_]+$", "", stem).strip()
     if not stem:
         stem = p.stem
@@ -249,18 +250,49 @@ def main():
             break
         div_name = item_plan.get("division", "Bangladesh")
         dist_name = item_plan.get("district", "")
-        subjects = ["Bangladesh", "Mouza Maps", "Cadastral Maps", "Land Records", div_name]
+        upazilas = sorted(
+            {
+                f["rel_path"].split("/")[0].strip("-_ ")
+                for f in item_plan["files"]
+                if "/" in f["rel_path"] and f["rel_path"].split("/")[0].strip("-_ ")
+            }
+        )
+        subjects = [
+            "Bangladesh",
+            "Mouza Maps",
+            "Cadastral Maps",
+            "Land Records",
+            "Bangladesh Biggest Public Database",
+            "CS SA RS BS Mouza Map",
+            "বাংলাদেশ মৌজা ম্যাপ",
+            div_name,
+        ]
         if dist_name and dist_name != div_name:
             subjects.append(dist_name)
+        subjects.extend(upazilas[:25])
+
+        part_suffix = (
+            f" (Part {item_plan['part']:02d}/{item_plan['total_parts']:02d})"
+            if item_plan.get("total_parts", 1) > 1
+            else ""
+        )
+        seo_title = (
+            item_plan["title"]
+            if div_name == "Documentation"
+            else f"Bangladesh Mouza Maps: {dist_name} District, {div_name} Division — CS, SA, RS, BS Cadastral Maps{part_suffix} | Bangladesh Biggest Public Database"
+        )
+        upazila_text = f" Upazilas included: {', '.join(upazilas)}." if upazilas else ""
         metadata = {
             "mediatype": "texts",
-            "title": item_plan["title"],
+            "title": seo_title,
             "creator": "Bangladesh Biggest Public Database",
             "subject": subjects,
             "description": (
-                f"Bangladesh Mouza Maps ({div_name} / {dist_name}) archived from Google Drive "
-                f"({MOUZA_ROOT_ID}) with SHA-256 deduplication and verification. "
-                f"Repository: https://github.com/salman-anik/Bangladesh-Biggest-Public-Database"
+                f"Official Bangladesh Mouza Maps (মৌজা ম্যাপ) for {dist_name} District, {div_name} Division "
+                f"({item_plan['file_count']} files, {item_plan['total_bytes'] / (1024**3):.2f} GiB).{upazila_text} "
+                f"Includes CS, SA, RS, BS, and Diara cadastral survey maps in original PDF/image formats. "
+                f"Free public archive by Bangladesh Biggest Public Database: "
+                f"https://github.com/salman-anik/Bangladesh-Biggest-Public-Database"
             ),
         }
         ok, rep = core.process_ia_item(

@@ -772,6 +772,11 @@ def process_ia_item(
     )
 
     exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
+    if exists and metadata:
+        try:
+            session.get_item(identifier).modify_metadata(metadata)
+        except Exception:
+            pass
     item_lock = threading.Lock()
     sha_lock = threading.Lock()
     item_created = exists
@@ -1062,12 +1067,24 @@ def main():
         if STOP_EVENT.is_set() or deadline_reached():
             hit_time_limit = True
             break
+        topics = sorted(
+            {
+                f["rel_path"].split("/")[0].strip()
+                for f in item_plan["files"]
+                if "/" in f["rel_path"] and f["rel_path"].split("/")[0].strip()
+            }
+        )
+        topic_text = f" Subfolders/Topics: {', '.join(topics[:30])}." if topics else ""
+        item_subjects = list(dict.fromkeys(subjects + ["Bangladesh Biggest Public Database"] + topics[:20]))
         metadata = {
             "mediatype": args.mediatype,
-            "title": item_plan["title"],
+            "title": f"{item_plan['title']} | Bangladesh Biggest Public Database",
             "creator": "Bangladesh Biggest Public Database",
-            "subject": subjects,
-            "description": base_desc,
+            "subject": item_subjects,
+            "description": (
+                f"{base_desc} ({item_plan['file_count']} files, "
+                f"{item_plan['total_bytes'] / (1024**3):.2f} GiB).{topic_text}"
+            ),
         }
         ok, rep = process_ia_item(
             drive,
