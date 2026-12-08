@@ -13,6 +13,7 @@ Reuses the core streaming engine in `scripts/gdrive_to_ia.py`:
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -35,6 +36,30 @@ DIVISIONS = [
     "Rangpur",
     "Sylhet",
 ]
+
+MOUZAMAP_RE = re.compile(
+    r"(?:\s*[-–—_]\s*)?\(\s*(?:https?://)?(?:www\.)?mouza\s*map\.(?:tech|com|org|net|bd|info)[^)]*\)"
+    r"|(?:https?://)?(?:www\.)?mouza\s*map\.(?:tech|com|org|net|bd|info)",
+    re.IGNORECASE,
+)
+
+
+def clean_mouza_filename(name: str) -> str:
+    """Strip third-party mouzamap.* domain tags from map filenames while preserving extension."""
+    p = Path(name)
+    stem = MOUZAMAP_RE.sub("", p.stem)
+    stem = re.sub(r"[\s\-–—_]+$", "", stem).strip()
+    if not stem:
+        stem = p.stem
+    return f"{stem}{p.suffix}"
+
+
+def clean_mouza_rel_path(rel_path: str) -> str:
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return rel_path
+    parts[-1] = clean_mouza_filename(parts[-1])
+    return "/".join(parts)
 
 
 def build_documentation_plan(drive, dedup_sha: set[str], max_files: int, max_bytes: int) -> list[dict]:
@@ -114,6 +139,9 @@ def build_division_plan(
         dist_slug = core.slugify(dist_name, max_len=28)
         print(f"  Crawling {division_name}/{dist_name} ({dist_id})...", flush=True)
         files, st = core.crawl_drive_folder(drive, dist_id, dedup_sha256=dedup_sha)
+        for f in files:
+            f["name"] = clean_mouza_filename(f["name"])
+            f["rel_path"] = clean_mouza_rel_path(f["rel_path"])
 
         div_stats["unique_files"] += st["unique_files"]
         div_stats["unique_bytes"] += st["unique_bytes"]
