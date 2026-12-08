@@ -270,6 +270,7 @@ def main():
             metadata=metadata,
             workers=args.workers,
             runtime_dedup_sha256=dedup_sha,
+            cleanup_stale_ia_pattern=MOUZAMAP_RE,
         )
         reports.append(rep)
         if rep.get("partial"):

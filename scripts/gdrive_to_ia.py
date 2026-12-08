@@ -756,6 +756,7 @@ def process_ia_item(
     workers: int = 3,
     tmp_root: Path | None = None,
     runtime_dedup_sha256: set[str] | None = None,
+    cleanup_stale_ia_pattern: re.Pattern | None = None,
 ) -> tuple[bool, dict]:
     """Stream all files in a single partitioned IA item from Drive -> /tmp -> IA, then verify."""
     identifier = item_plan["identifier"]
@@ -931,6 +932,23 @@ def process_ia_item(
         finally:
             if sums_path.exists():
                 sums_path.unlink(missing_ok=True)
+
+    # Remove stale IA files (e.g. old uncleaned mouzamap.* filenames) from Internet Archive only
+    if cleanup_stale_ia_pattern and item_created and not hit_time_limit and not failed_files:
+        expected_set = {e["remote_path"] for e in verified_expected}
+        stale_ia = [
+            fname
+            for fname in existing_files
+            if fname not in expected_set and cleanup_stale_ia_pattern.search(fname)
+        ]
+        if stale_ia:
+            print(f"[{identifier}] Removing {len(stale_ia)} stale IA file(s) with old domain tags...", flush=True)
+            try:
+                ia_item = session.get_item(identifier)
+                for i in range(0, len(stale_ia), 50):
+                    ia_item.delete(files=stale_ia[i : i + 50])
+            except Exception as exc:
+                print(f"[{identifier}] Warning: failed to delete stale IA files: {exc}", flush=True)
 
     # Phase 5 verification (only full pass if not time-limited and no failed files)
     if hit_time_limit or failed_files:
