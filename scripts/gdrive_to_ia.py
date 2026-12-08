@@ -564,8 +564,18 @@ def get_ia_session():
 
 def fetch_existing_ia_state(session, identifier: str) -> tuple[bool, dict[str, dict], dict[str, str]]:
     """Fetch existing files and any existing SHA256SUMS.txt from an Internet Archive item."""
-    item = session.get_item(identifier)
-    if not item.exists:
+    item = None
+    for attempt in range(4):
+        try:
+            item = session.get_item(identifier)
+            if not item.exists:
+                return False, {}, {}
+            break
+        except Exception:
+            if attempt == 3:
+                return False, {}, {}
+            time.sleep(5 * (attempt + 1))
+    if item is None or not item.exists:
         return False, {}, {}
 
     existing_files = {}
@@ -622,13 +632,13 @@ def ia_upload_with_retries(session, identifier: str, files_map: dict, metadata: 
     raise RuntimeError(f"IA upload failed for {identifier}: {last_err}")
 
 
-def check_public_url(identifier: str, retries: int = 4) -> int:
+def check_public_url(identifier: str, retries: int = 6) -> int:
     url = f"https://archive.org/details/{identifier}"
     last_code = 0
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="HEAD")
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 last_code = resp.status
                 if last_code == 200:
                     return 200
@@ -638,7 +648,7 @@ def check_public_url(identifier: str, retries: int = 4) -> int:
                 # Fallback to GET if HEAD not allowed
                 try:
                     req2 = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
-                    with urllib.request.urlopen(req2, timeout=30) as resp2:
+                    with urllib.request.urlopen(req2, timeout=45) as resp2:
                         last_code = resp2.status
                         if last_code == 200:
                             return 200
@@ -657,22 +667,24 @@ def verify_ia_item(session, identifier: str, expected_files: list[dict], require
     errors = []
     actual_files = {}
 
-    for attempt in range(4):
-        item = session.get_item(identifier)
-        if item.exists:
-            actual_files = {
-                f["name"]: {
-                    "size": int(f["size"]) if f.get("size") is not None else -1,
-                    "md5": (f.get("md5") or "").strip().lower(),
+    for attempt in range(12):
+        try:
+            item = session.get_item(identifier)
+            if item.exists:
+                actual_files = {
+                    f["name"]: {
+                        "size": int(f["size"]) if f.get("size") is not None else -1,
+                        "md5": (f.get("md5") or "").strip().lower(),
+                    }
+                    for f in item.files
+                    if f.get("name")
                 }
-                for f in item.files
-                if f.get("name")
-            }
-            # Check if all expected files are visible yet
-            not_yet = [e["remote_path"] for e in expected_files if e["remote_path"] not in actual_files]
-            if not not_yet and (not require_sha256sums or "SHA256SUMS.txt" in actual_files):
-                break
-        time.sleep(8)
+                not_yet = [e["remote_path"] for e in expected_files if e["remote_path"] not in actual_files]
+                if not not_yet and (not require_sha256sums or "SHA256SUMS.txt" in actual_files):
+                    break
+        except Exception:
+            pass
+        time.sleep(15)
 
     if not actual_files:
         errors.append("Item does not exist or has no files on Internet Archive.")
