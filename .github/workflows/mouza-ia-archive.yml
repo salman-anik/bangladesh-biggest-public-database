@@ -1,0 +1,125 @@
+name: Archive Mouza Maps to Internet Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      division:
+        description: 'Optional division filter (Documentation, Barishal, Chattogram, Dhaka, Khulna, Mymensingh, Rajshahi, Rangpur, Sylhet; empty = all)'
+        required: false
+        default: ''
+      workers:
+        description: 'Parallel streaming workers per division'
+        required: false
+        default: '3'
+      limit_minutes:
+        description: 'Stop cleanly before 6h GitHub limit (minutes)'
+        required: false
+        default: '315'
+      plan_only:
+        description: 'Crawl and generate partition plan only (no uploads)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        division: ${{ fromJson(github.event.inputs.division != '' && format('["{0}"]', github.event.inputs.division) || '["Documentation","Barishal","Chattogram","Dhaka","Khulna","Mymensingh","Rajshahi","Rangpur","Sylhet"]') }}
+    concurrency:
+      group: mouza-ia-archive-${{ matrix.division }}
+      cancel-in-progress: false
+    outputs:
+      elapsed: ${{ steps.run_archive.outputs.elapsed }}
+
+    steps:
+      - name: Check Required Secrets
+        id: check_secrets
+        env:
+          HAS_GDRIVE: ${{ secrets.GDRIVE_OAUTH_JSON != '' }}
+          HAS_IAS3_AK: ${{ secrets.IAS3_ACCESS_KEY != '' }}
+          HAS_IAS3_SK: ${{ secrets.IAS3_SECRET_KEY != '' }}
+        run: |
+          if [ "$HAS_GDRIVE" != "true" ] || [ "$HAS_IAS3_AK" != "true" ] || [ "$HAS_IAS3_SK" != "true" ]; then
+            echo "Missing required secrets (GDRIVE_OAUTH_JSON, IAS3_ACCESS_KEY, IAS3_SECRET_KEY)."
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: pip install --quiet internetarchive
+
+      - name: Stream Mouza Maps to Internet Archive
+        id: run_archive
+        env:
+          GDRIVE_OAUTH_JSON: ${{ secrets.GDRIVE_OAUTH_JSON }}
+          IAS3_ACCESS_KEY: ${{ secrets.IAS3_ACCESS_KEY }}
+          IAS3_SECRET_KEY: ${{ secrets.IAS3_SECRET_KEY }}
+          TARGET_DIVISION: ${{ matrix.division }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '3' }}
+          INPUT_LIMIT_MINUTES: ${{ github.event.inputs.limit_minutes || '315' }}
+          PLAN_ONLY: ${{ github.event.inputs.plan_only }}
+        run: |
+          START_TS=$(date +%s)
+          EXTRA_FLAGS=""
+          if [ "$PLAN_ONLY" = "true" ]; then
+            EXTRA_FLAGS="--plan-only"
+          fi
+          python -u land/maps/archive_to_ia.py \
+            --division "$TARGET_DIVISION" \
+            --workers "$INPUT_WORKERS" \
+            --limit-minutes "$INPUT_LIMIT_MINUTES" \
+            --plan-out "/tmp/plan_${TARGET_DIVISION}.json" \
+            --report-out "/tmp/report_${TARGET_DIVISION}.json" \
+            $EXTRA_FLAGS
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - START_TS))
+          echo "elapsed=$ELAPSED" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Plan & Verification Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mouza-ia-${{ matrix.division }}
+          path: |
+            /tmp/plan_*.json
+            /tmp/report_*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  chain:
+    needs: [archive]
+    if: always() && github.event.inputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MAX_ELAPSED: ${{ needs.archive.outputs.elapsed }}
+      TARGET_DIVISION: ${{ github.event.inputs.division }}
+    steps:
+      - name: Chain Next Run if Time-Capped
+        run: |
+          echo "Matrix finished (last elapsed: ${MAX_ELAPSED:-0}s)."
+          if [ "${MAX_ELAPSED:-0}" -ge 15000 ]; then
+            echo "Chaining next Mouza IA archive run..."
+            if [ -n "$TARGET_DIVISION" ]; then
+              gh workflow run mouza-ia-archive.yml -f division="$TARGET_DIVISION"
+            else
+              gh workflow run mouza-ia-archive.yml
+            fi
+          fi

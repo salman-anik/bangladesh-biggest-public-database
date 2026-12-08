@@ -1,0 +1,162 @@
+name: Archive eBook Library to Internet Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      subcategory:
+        description: 'Optional subcategory name filter (empty = all 9 subcategories in parallel)'
+        required: false
+        default: ''
+      workers:
+        description: 'Parallel streaming workers per subcategory'
+        required: false
+        default: '3'
+      limit_minutes:
+        description: 'Stop cleanly before 6h GitHub limit (minutes)'
+        required: false
+        default: '315'
+      plan_only:
+        description: 'Crawl and generate partition plan only (no uploads)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - name: Build Subcategory Matrix
+        id: build
+        env:
+          FILTER: ${{ github.event.inputs.subcategory }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cats = [
+              {"name": "Authors & Scholars", "folder_id": "1HG9mZ-FGPOydiFc8h32iIDsKYGY-j9DB", "ia_prefix": "bd-ebook-library-authors-scholars"},
+              {"name": "Bangla Books", "folder_id": "12SSwDn9I1QPsFynHYuPVgIbStsL-S8gs", "ia_prefix": "bd-ebook-library-bangla-books"},
+              {"name": "Education & Textbooks", "folder_id": "1Hoy8Zv0ObmQcGLrDUhmkGSYK_DDSK1BR", "ia_prefix": "bd-ebook-library-education-textbooks"},
+              {"name": "English Books", "folder_id": "1T250ptAUwZnv80QxH34qFApKhRZ_s4d9", "ia_prefix": "bd-ebook-library-english-books"},
+              {"name": "Library Management", "folder_id": "1GkKPJ4-Xt8dx954uMhfVZkvYpivU7ukv", "ia_prefix": "bd-ebook-library-library-management"},
+              {"name": "Reference & Research", "folder_id": "1p2RgJYCjE1Z8uvIizVfMgKRYB3BFp57B", "ia_prefix": "bd-ebook-library-reference-research"},
+              {"name": "Religion Books", "folder_id": "1feCztJCCjKkLJJxJhkN7jyGhCMJiz2K8", "ia_prefix": "bd-ebook-library-religion-books"},
+              {"name": "Review & Unclassified", "folder_id": "17xG7eM-GtkED3hWMfT1riucin9fnlI2t", "ia_prefix": "bd-ebook-library-review-unclassified"},
+              {"name": "Series & Collections", "folder_id": "1_dHgKueL1AS_EbaXUO-XWCtrgal1JZ8m", "ia_prefix": "bd-ebook-library-series-collections"},
+          ]
+          flt = os.environ.get("FILTER", "").strip().lower()
+          if flt:
+              cats = [c for c in cats if c["name"].lower() == flt or c["ia_prefix"].lower() == flt]
+              if not cats:
+                  raise SystemExit(f"Unknown subcategory filter: {flt}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(cats)}\n")
+          PY
+
+  archive:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        cat: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    concurrency:
+      group: ebook-ia-archive-${{ matrix.cat.ia_prefix }}
+      cancel-in-progress: false
+    outputs:
+      elapsed: ${{ steps.run_archive.outputs.elapsed }}
+
+    steps:
+      - name: Check Required Secrets
+        env:
+          HAS_GDRIVE: ${{ secrets.GDRIVE_OAUTH_JSON != '' }}
+          HAS_IAS3_AK: ${{ secrets.IAS3_ACCESS_KEY != '' }}
+          HAS_IAS3_SK: ${{ secrets.IAS3_SECRET_KEY != '' }}
+        run: |
+          if [ "$HAS_GDRIVE" != "true" ] || [ "$HAS_IAS3_AK" != "true" ] || [ "$HAS_IAS3_SK" != "true" ]; then
+            echo "Missing required secrets (GDRIVE_OAUTH_JSON, IAS3_ACCESS_KEY, IAS3_SECRET_KEY)."
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: pip install --quiet internetarchive
+
+      - name: Stream eBook Subcategory to Internet Archive
+        id: run_archive
+        env:
+          GDRIVE_OAUTH_JSON: ${{ secrets.GDRIVE_OAUTH_JSON }}
+          IAS3_ACCESS_KEY: ${{ secrets.IAS3_ACCESS_KEY }}
+          IAS3_SECRET_KEY: ${{ secrets.IAS3_SECRET_KEY }}
+          FOLDER_ID: ${{ matrix.cat.folder_id }}
+          IA_PREFIX: ${{ matrix.cat.ia_prefix }}
+          CAT_NAME: ${{ matrix.cat.name }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '3' }}
+          INPUT_LIMIT_MINUTES: ${{ github.event.inputs.limit_minutes || '315' }}
+          PLAN_ONLY: ${{ github.event.inputs.plan_only }}
+        run: |
+          START_TS=$(date +%s)
+          EXTRA_FLAGS=""
+          if [ "$PLAN_ONLY" = "true" ]; then
+            EXTRA_FLAGS="--plan-only"
+          fi
+          python -u scripts/gdrive_to_ia.py \
+            --folder-id "$FOLDER_ID" \
+            --ia-prefix "$IA_PREFIX" \
+            --title-prefix "Bangladesh Biggest eBook Library — $CAT_NAME" \
+            --subjects "Bangladesh,eBooks,Library,Public Database,$CAT_NAME" \
+            --workers "$INPUT_WORKERS" \
+            --limit-minutes "$INPUT_LIMIT_MINUTES" \
+            --plan-out "/tmp/plan_${IA_PREFIX}.json" \
+            --report-out "/tmp/report_${IA_PREFIX}.json" \
+            $EXTRA_FLAGS
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - START_TS))
+          echo "elapsed=$ELAPSED" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Plan & Verification Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebook-ia-${{ matrix.cat.ia_prefix }}
+          path: |
+            /tmp/plan_*.json
+            /tmp/report_*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  chain:
+    needs: [archive]
+    if: always() && github.event.inputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MAX_ELAPSED: ${{ needs.archive.outputs.elapsed }}
+      SUBCATEGORY: ${{ github.event.inputs.subcategory }}
+    steps:
+      - name: Chain Next Run if Time-Capped
+        run: |
+          echo "Matrix finished (last elapsed: ${MAX_ELAPSED:-0}s)."
+          if [ "${MAX_ELAPSED:-0}" -ge 15000 ]; then
+            echo "Chaining next eBook IA archive run..."
+            if [ -n "$SUBCATEGORY" ]; then
+              gh workflow run ebook-library-ia-archive.yml -f subcategory="$SUBCATEGORY"
+            else
+              gh workflow run ebook-library-ia-archive.yml
+            fi
+          fi

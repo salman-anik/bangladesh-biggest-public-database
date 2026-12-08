@@ -1,0 +1,112 @@
+name: Archive Any Google Drive Folder to Internet Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      folder_id:
+        description: 'Google Drive folder ID to archive (read-only)'
+        required: true
+      ia_prefix:
+        description: 'Internet Archive identifier prefix (e.g. bd-public-dataset-xyz)'
+        required: true
+      title_prefix:
+        description: 'Internet Archive item title prefix'
+        required: true
+      subjects:
+        description: 'Comma-separated Internet Archive subjects'
+        required: false
+        default: 'Bangladesh,Public Database'
+      mediatype:
+        description: 'Internet Archive mediatype (texts, data, audio, movies)'
+        required: false
+        default: 'texts'
+      workers:
+        description: 'Parallel streaming workers'
+        required: false
+        default: '3'
+      limit_minutes:
+        description: 'Stop cleanly before 6h GitHub limit (minutes)'
+        required: false
+        default: '315'
+      plan_only:
+        description: 'Crawl and generate partition plan only (no uploads)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    concurrency:
+      group: gdrive-folder-to-ia-${{ github.event.inputs.ia_prefix }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Check Required Secrets
+        env:
+          HAS_GDRIVE: ${{ secrets.GDRIVE_OAUTH_JSON != '' }}
+          HAS_IAS3_AK: ${{ secrets.IAS3_ACCESS_KEY != '' }}
+          HAS_IAS3_SK: ${{ secrets.IAS3_SECRET_KEY != '' }}
+        run: |
+          if [ "$HAS_GDRIVE" != "true" ] || [ "$HAS_IAS3_AK" != "true" ] || [ "$HAS_IAS3_SK" != "true" ]; then
+            echo "Missing required secrets (GDRIVE_OAUTH_JSON, IAS3_ACCESS_KEY, IAS3_SECRET_KEY)."
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: pip install --quiet internetarchive
+
+      - name: Stream Folder to Internet Archive
+        env:
+          GDRIVE_OAUTH_JSON: ${{ secrets.GDRIVE_OAUTH_JSON }}
+          IAS3_ACCESS_KEY: ${{ secrets.IAS3_ACCESS_KEY }}
+          IAS3_SECRET_KEY: ${{ secrets.IAS3_SECRET_KEY }}
+          FOLDER_ID: ${{ github.event.inputs.folder_id }}
+          IA_PREFIX: ${{ github.event.inputs.ia_prefix }}
+          TITLE_PREFIX: ${{ github.event.inputs.title_prefix }}
+          SUBJECTS: ${{ github.event.inputs.subjects || 'Bangladesh,Public Database' }}
+          MEDIATYPE: ${{ github.event.inputs.mediatype || 'texts' }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '3' }}
+          INPUT_LIMIT_MINUTES: ${{ github.event.inputs.limit_minutes || '315' }}
+          PLAN_ONLY: ${{ github.event.inputs.plan_only }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "$PLAN_ONLY" = "true" ]; then
+            EXTRA_FLAGS="--plan-only"
+          fi
+          python -u scripts/gdrive_to_ia.py \
+            --folder-id "$FOLDER_ID" \
+            --ia-prefix "$IA_PREFIX" \
+            --title-prefix "$TITLE_PREFIX" \
+            --subjects "$SUBJECTS" \
+            --mediatype "$MEDIATYPE" \
+            --workers "$INPUT_WORKERS" \
+            --limit-minutes "$INPUT_LIMIT_MINUTES" \
+            --plan-out "/tmp/plan_${IA_PREFIX}.json" \
+            --report-out "/tmp/report_${IA_PREFIX}.json" \
+            $EXTRA_FLAGS
+
+      - name: Upload Plan & Verification Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdrive-ia-${{ github.event.inputs.ia_prefix }}
+          path: |
+            /tmp/plan_*.json
+            /tmp/report_*.json
+          if-no-files-found: ignore
+          retention-days: 30
