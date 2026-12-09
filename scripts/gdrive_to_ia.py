@@ -649,6 +649,8 @@ def ia_upload_with_retries(
             low = last_err.lower()
             if "unacceptable" in low or "syntax error detected in pdf" in low:
                 raise UnacceptableContentError(last_err)
+            if "taken offline" in low:
+                raise RuntimeError(f"IA item offline for {identifier}: {last_err}")
             if any(k in low for k in ("accesskey_tasks_queued", "reduce your request rate", "appears to be spam", "503", "429")):
                 delay = min(240, 30 * (2 ** min(attempt, 3))) + random.uniform(1, 8)
             else:
@@ -836,7 +838,7 @@ def process_ia_item(
 
     def download_one(entry: dict):
         rpath = entry["remote_path"]
-        local_tmp = tmp_root / f"{identifier}_{entry['id']}_{Path(rpath).name}"
+        local_tmp = tmp_root / f"{entry['id']}{Path(rpath).suffix}"
         dl_bytes, sha256_hex, md5_hex = drive.download_file_to_path(
             entry["id"], local_tmp, mime_type=entry.get("mime_type", "")
         )

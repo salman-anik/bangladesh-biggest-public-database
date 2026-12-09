@@ -14,7 +14,7 @@ on:
       limit_minutes:
         description: 'Stop cleanly before 6h GitHub limit (minutes)'
         required: false
-        default: '315'
+        default: '300'
       plan_only:
         description: 'Crawl and generate partition plan only (no uploads)'
         required: false
@@ -177,8 +177,8 @@ jobs:
           if [ "${MAX_ELAPSED:-0}" -ge 15000 ]; then
             echo "Chaining next Public Database IA archive run..."
             if [ -n "$CATEGORY" ]; then
-              gh workflow run public-database-ia-archive.yml -f category="$CATEGORY"
+              gh workflow run -R "${{ github.repository }}" public-database-ia-archive.yml -f category="$CATEGORY"
             else
-              gh workflow run public-database-ia-archive.yml
+              gh workflow run -R "${{ github.repository }}" public-database-ia-archive.yml
             fi
           fi

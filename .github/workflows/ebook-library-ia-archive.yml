@@ -14,7 +14,7 @@ on:
       limit_minutes:
         description: 'Stop cleanly before 6h GitHub limit (minutes)'
         required: false
-        default: '315'
+        default: '300'
       plan_only:
         description: 'Crawl and generate partition plan only (no uploads)'
         required: false
@@ -41,7 +41,7 @@ jobs:
           cats = [
               {"name": "Authors & Scholars", "folder_id": "1HG9mZ-FGPOydiFc8h32iIDsKYGY-j9DB", "ia_prefix": "bd-ebook-library-authors-scholars"},
               {"name": "Bangla Books", "folder_id": "12SSwDn9I1QPsFynHYuPVgIbStsL-S8gs", "ia_prefix": "bd-ebook-library-bangla-books"},
-              {"name": "Education & Textbooks", "folder_id": "1Hoy8Zv0ObmQcGLrDUhmkGSYK_DDSK1BR", "ia_prefix": "bd-ebook-library-education-textbooks"},
+              {"name": "Education & Textbooks", "folder_id": "1Hoy8Zv0ObmQcGLrDUhmkGSYK_DDSK1BR", "ia_prefix": "bd-ebook-library-education-textbooks-v2"},
               {"name": "English Books", "folder_id": "1T250ptAUwZnv80QxH34qFApKhRZ_s4d9", "ia_prefix": "bd-ebook-library-english-books"},
               {"name": "Library Management", "folder_id": "1GkKPJ4-Xt8dx954uMhfVZkvYpivU7ukv", "ia_prefix": "bd-ebook-library-library-management"},
               {"name": "Reference & Research", "folder_id": "1p2RgJYCjE1Z8uvIizVfMgKRYB3BFp57B", "ia_prefix": "bd-ebook-library-reference-research"},
@@ -156,8 +156,8 @@ jobs:
           if [ "${MAX_ELAPSED:-0}" -ge 15000 ]; then
             echo "Chaining next eBook IA archive run..."
             if [ -n "$SUBCATEGORY" ]; then
-              gh workflow run ebook-library-ia-archive.yml -f subcategory="$SUBCATEGORY"
+              gh workflow run -R "${{ github.repository }}" ebook-library-ia-archive.yml -f subcategory="$SUBCATEGORY"
             else
-              gh workflow run ebook-library-ia-archive.yml
+              gh workflow run -R "${{ github.repository }}" ebook-library-ia-archive.yml
             fi
           fi

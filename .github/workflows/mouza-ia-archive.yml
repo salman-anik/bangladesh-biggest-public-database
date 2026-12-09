@@ -14,7 +14,7 @@ on:
       limit_minutes:
         description: 'Stop cleanly before 6h GitHub limit (minutes)'
         required: false
-        default: '315'
+        default: '300'
       plan_only:
         description: 'Crawl and generate partition plan only (no uploads)'
         required: false
@@ -119,8 +119,8 @@ jobs:
           if [ "${MAX_ELAPSED:-0}" -ge 15000 ]; then
             echo "Chaining next Mouza IA archive run..."
             if [ -n "$TARGET_DIVISION" ]; then
-              gh workflow run mouza-ia-archive.yml -f division="$TARGET_DIVISION"
+              gh workflow run -R "${{ github.repository }}" mouza-ia-archive.yml -f division="$TARGET_DIVISION"
             else
-              gh workflow run mouza-ia-archive.yml
+              gh workflow run -R "${{ github.repository }}" mouza-ia-archive.yml
             fi
           fi
