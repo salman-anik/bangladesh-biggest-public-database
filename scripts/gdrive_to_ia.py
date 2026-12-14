@@ -78,6 +78,22 @@ def slugify(text: str, max_len: int = 72) -> str:
     return slug or "item"
 
 
+def _truncate_component_utf8(part: str, max_bytes: int = 220) -> str:
+    """Truncate a single path component to <= max_bytes UTF-8 bytes (IA S3 limit is 230)."""
+    if len(part.encode("utf-8")) <= max_bytes:
+        return part
+    stem, ext = os.path.splitext(part)
+    if not stem or len(ext.encode("utf-8")) > 24:
+        stem, ext = part, ""
+    h = hashlib.sha1(part.encode("utf-8")).hexdigest()[:8]
+    tail = f"_{h}{ext}"
+    budget = max_bytes - len(tail.encode("utf-8"))
+    if budget <= 0:
+        return part.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    trunc_stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip()
+    return f"{trunc_stem}{tail}"
+
+
 def sanitize_remote_path(rel_path: str) -> str:
     """Sanitize a relative path for Internet Archive S3 keys while preserving Unicode and extensions."""
     parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p not in (".", "..")]
@@ -86,7 +102,7 @@ def sanitize_remote_path(rel_path: str) -> str:
         # Replace S3-problematic characters while keeping Bengali/Unicode letters
         p = re.sub(r"[#?%\\<>:\"|*\x00-\x1f]", "_", part).strip()
         if p:
-            cleaned.append(p)
+            cleaned.append(_truncate_component_utf8(p, max_bytes=220))
     return "/".join(cleaned) or "unnamed_file"
 
 
@@ -274,6 +290,14 @@ class GdriveRestBackend:
                 last_err = f"HTTP {exc.code}: {err_body}"
                 if exc.code == 401:
                     self._get_token(force_refresh=True)
+                elif (
+                    exc.code == 403
+                    and "cannotdownloadabusivefile" in err_body.lower()
+                    and "acknowledgeAbuse=true" not in url
+                    and mime_type not in GOOGLE_EXPORT_MIME
+                ):
+                    url = f"{url}&acknowledgeAbuse=true"
+                    continue
                 elif exc.code not in (403, 429, 500, 502, 503, 504):
                     raise RuntimeError(last_err)
                 self._backoff_sleep(attempt, exc.code, last_err)
@@ -493,7 +517,10 @@ def assign_unique_remote_paths(files: list[dict]) -> list[dict]:
         rpath = sanitize_remote_path(f["rel_path"])
         if rpath.lower() in used:
             p = Path(rpath)
-            rpath = str(p.with_name(f"{p.stem}__{f['id'][:6]}{p.suffix}")).replace("\\", "/")
+            id_tag = f"__{f['id'][:6]}{p.suffix}"
+            stem_budget = 220 - len(id_tag.encode("utf-8"))
+            trunc_stem = p.stem.encode("utf-8")[: max(1, stem_budget)].decode("utf-8", errors="ignore").rstrip()
+            rpath = str(p.with_name(f"{trunc_stem}{id_tag}")).replace("\\", "/")
         used.add(rpath.lower())
         entry = dict(f)
         entry["remote_path"] = rpath
@@ -611,12 +638,16 @@ class UnacceptableContentError(RuntimeError):
     """Raised when Internet Archive permanently rejects a file (e.g. corrupted PDF)."""
 
 
+class ItemOfflineError(RuntimeError):
+    """Raised when an Internet Archive item has been taken offline (darkened)."""
+
+
 def ia_upload_with_retries(
     session,
     identifier: str,
     files_map: dict,
     metadata: dict | None = None,
-    retries: int = 6,
+    retries: int = 8,
     queue_derive: bool = True,
 ):
     last_err = ""
@@ -642,7 +673,7 @@ def ia_upload_with_retries(
                         raise UnacceptableContentError(f"IA rejected content: {txt}")
                     raise RuntimeError(f"IA upload HTTP {r.status_code}: {txt}")
             return
-        except UnacceptableContentError:
+        except (UnacceptableContentError, ItemOfflineError):
             raise
         except Exception as exc:
             last_err = str(exc)
@@ -650,8 +681,10 @@ def ia_upload_with_retries(
             if "unacceptable" in low or "syntax error detected in pdf" in low:
                 raise UnacceptableContentError(last_err)
             if "taken offline" in low:
-                raise RuntimeError(f"IA item offline for {identifier}: {last_err}")
-            if any(k in low for k in ("accesskey_tasks_queued", "reduce your request rate", "appears to be spam", "503", "429")):
+                raise ItemOfflineError(f"IA item offline for {identifier}: {last_err}")
+            if "invalid argument" in low:
+                raise RuntimeError(f"IA invalid argument for {identifier}: {last_err}")
+            if any(k in low for k in ("accesskey_tasks_queued", "reduce your request rate", "total_tasks_queued", "appears to be spam", "503", "429")):
                 delay = min(240, 30 * (2 ** min(attempt, 3))) + random.uniform(1, 8)
             else:
                 delay = min(60, 8 * (attempt + 1))
@@ -770,7 +803,8 @@ def process_ia_item(
     cleanup_stale_ia_pattern: re.Pattern | None = None,
 ) -> tuple[bool, dict]:
     """Stream all files in a single partitioned IA item from Drive -> /tmp -> IA, then verify."""
-    identifier = item_plan["identifier"]
+    base_identifier = item_plan["identifier"]
+    identifier = base_identifier
     files = item_plan["files"]
     if tmp_root is None:
         tmp_root = Path(tempfile.gettempdir()) / f"ia_stream_{os.getpid()}"
@@ -783,6 +817,14 @@ def process_ia_item(
     )
 
     exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
+    offline_version = 1
+    while exists and getattr(session.get_item(identifier), "is_dark", False) and offline_version < 5:
+        offline_version += 1
+        next_id = f"{base_identifier}-v{offline_version}"
+        print(f"[{identifier}] Item is dark/offline on IA; switching to {next_id}", flush=True)
+        identifier = next_id
+        exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
+
     if exists and metadata:
         try:
             session.get_item(identifier).modify_metadata(metadata)
@@ -882,7 +924,37 @@ def process_ia_item(
             files_map = {ent["remote_path"]: str(lpath) for ent, lpath, _, _, _ in staged}
             meta_arg = metadata if not item_created else None
             try:
-                ia_upload_with_retries(session, identifier, files_map, metadata=meta_arg)
+                try:
+                    ia_upload_with_retries(
+                        session, identifier, files_map, metadata=meta_arg, queue_derive=False
+                    )
+                except ItemOfflineError:
+                    if offline_version >= 5:
+                        raise
+                    while offline_version < 5:
+                        offline_version += 1
+                        next_id = f"{base_identifier}-v{offline_version}"
+                        print(
+                            f"[{identifier}] Item taken offline; falling back to {next_id}",
+                            flush=True,
+                        )
+                        identifier = next_id
+                        exists, existing_files, existing_sha256 = fetch_existing_ia_state(
+                            session, identifier
+                        )
+                        item_created = exists
+                        try:
+                            ia_upload_with_retries(
+                                session,
+                                identifier,
+                                files_map,
+                                metadata=(metadata if not item_created else None),
+                                queue_derive=False,
+                            )
+                            break
+                        except ItemOfflineError:
+                            if offline_version >= 5:
+                                raise
                 item_created = True
                 for ent, _, dl_bytes, sha256_hex, md5_hex in staged:
                     rpath = ent["remote_path"]
@@ -903,6 +975,7 @@ def process_ia_item(
                             identifier,
                             {rpath: str(lpath)},
                             metadata=(metadata if not item_created else None),
+                            queue_derive=False,
                         )
                         item_created = True
                         upd = dict(ent)
@@ -947,7 +1020,7 @@ def process_ia_item(
                 identifier,
                 tail_files,
                 metadata=metadata if not exists else None,
-                queue_derive=False,
+                queue_derive=bool(to_upload),
             )
         finally:
             if sums_path.exists():
