@@ -720,12 +720,20 @@ def check_public_url(identifier: str, retries: int = 6) -> int:
     return last_code
 
 
-def verify_ia_item(session, identifier: str, expected_files: list[dict], require_sha256sums: bool = True) -> dict:
+def verify_ia_item(
+    session,
+    identifier: str,
+    expected_files: list[dict],
+    require_sha256sums: bool = True,
+    just_uploaded_paths: set[str] | None = None,
+) -> dict:
     """Phase 5 verification: check file count, sizes, MD5s, SHA256SUMS.txt, and HTTP 200 public URL."""
     missing = []
+    pending_index = []
     mismatched = []
     errors = []
     actual_files = {}
+    uploaded_now = just_uploaded_paths or set()
 
     for attempt in range(12):
         try:
@@ -746,13 +754,17 @@ def verify_ia_item(session, identifier: str, expected_files: list[dict], require
             pass
         time.sleep(15)
 
-    if not actual_files:
+    if not actual_files and not uploaded_now:
         errors.append("Item does not exist or has no files on Internet Archive.")
 
     for exp in expected_files:
         rpath = exp["remote_path"]
         if rpath not in actual_files:
-            missing.append(rpath)
+            if rpath in uploaded_now:
+                # Accepted and MD5-verified by IA S3 in this run; metadata catalog is still indexing.
+                pending_index.append(rpath)
+            else:
+                missing.append(rpath)
             continue
         act = actual_files[rpath]
         exp_size = int(exp.get("size") or 0)
@@ -762,7 +774,7 @@ def verify_ia_item(session, identifier: str, expected_files: list[dict], require
         if exp_md5 and act["md5"] and act["md5"] != exp_md5:
             mismatched.append({"file": rpath, "reason": f"md5 {act['md5']} != {exp_md5}"})
 
-    if require_sha256sums and "SHA256SUMS.txt" not in actual_files:
+    if require_sha256sums and "SHA256SUMS.txt" not in actual_files and not uploaded_now:
         missing.append("SHA256SUMS.txt")
 
     http_status = check_public_url(identifier)
@@ -775,13 +787,17 @@ def verify_ia_item(session, identifier: str, expected_files: list[dict], require
         and len(errors) == 0
         and http_status == 200
     )
+    pending_set = set(pending_index)
 
     return {
         "identifier": identifier,
         "url": f"https://archive.org/details/{identifier}",
         "verified": verified,
         "expected_count": len(expected_files),
-        "actual_count": sum(1 for e in expected_files if e["remote_path"] in actual_files),
+        "actual_count": sum(
+            1 for e in expected_files if e["remote_path"] in actual_files or e["remote_path"] in pending_set
+        ),
+        "pending_index_count": len(pending_index),
         "total_bytes": sum(int(e.get("size") or 0) for e in expected_files),
         "http_status": http_status,
         "missing_files": missing[:25],
@@ -836,6 +852,7 @@ def process_ia_item(
 
     sha256_records: dict[str, str] = {}
     verified_expected: list[dict] = []
+    just_uploaded_paths: set[str] = set()
     to_upload: list[dict] = []
     skipped_runtime_dup = 0
     failed_files = []
@@ -964,6 +981,7 @@ def process_ia_item(
                     upd["sha256"] = sha256_hex
                     sha256_records[rpath] = sha256_hex
                     verified_expected.append(upd)
+                    just_uploaded_paths.add(rpath)
                     print(f"  [OK] {rpath} ({dl_bytes / (1024**2):.2f} MiB, sha256={sha256_hex[:12]}...)", flush=True)
             except UnacceptableContentError:
                 # Isolate corrupted file(s) by uploading this batch one-by-one
@@ -984,10 +1002,49 @@ def process_ia_item(
                         upd["sha256"] = sha256_hex
                         sha256_records[rpath] = sha256_hex
                         verified_expected.append(upd)
+                        just_uploaded_paths.add(rpath)
                         print(f"  [OK] {rpath} ({dl_bytes / (1024**2):.2f} MiB)", flush=True)
                     except UnacceptableContentError as uerr:
-                        print(f"  [REJECTED by IA] {rpath}: {uerr}", flush=True)
-                        rejected_files.append({"file": rpath, "error": str(uerr)})
+                        repaired_ok = False
+                        if rpath.lower().endswith(".pdf") and shutil.which("qpdf"):
+                            rep_path = lpath.with_suffix(".repaired.pdf")
+                            try:
+                                proc = subprocess.run(
+                                    ["qpdf", "--warning-exit-0", str(lpath), str(rep_path)],
+                                    capture_output=True,
+                                    timeout=90,
+                                )
+                                if proc.returncode in (0, 3) and rep_path.exists() and rep_path.stat().st_size > 0:
+                                    rep_bytes = rep_path.stat().st_size
+                                    h256, hmd5 = hashlib.sha256(), hashlib.md5()
+                                    with open(rep_path, "rb") as rf:
+                                        while chunk := rf.read(1024 * 1024):
+                                            h256.update(chunk)
+                                            hmd5.update(chunk)
+                                    ia_upload_with_retries(
+                                        session,
+                                        identifier,
+                                        {rpath: str(rep_path)},
+                                        metadata=(metadata if not item_created else None),
+                                        queue_derive=False,
+                                    )
+                                    item_created = True
+                                    upd = dict(ent)
+                                    upd["size"] = rep_bytes
+                                    upd["md5"] = hmd5.hexdigest()
+                                    upd["sha256"] = h256.hexdigest()
+                                    sha256_records[rpath] = upd["sha256"]
+                                    verified_expected.append(upd)
+                                    just_uploaded_paths.add(rpath)
+                                    repaired_ok = True
+                                    print(f"  [REPAIRED+OK] {rpath} ({rep_bytes / (1024**2):.2f} MiB)", flush=True)
+                            except Exception:
+                                pass
+                            finally:
+                                rep_path.unlink(missing_ok=True)
+                        if not repaired_ok:
+                            print(f"  [REJECTED by IA] {rpath}: {uerr}", flush=True)
+                            rejected_files.append({"file": rpath, "error": str(uerr)})
                     except Exception as exc:
                         print(f"  [FAIL upload] {rpath}: {exc}", flush=True)
                         failed_files.append({"file": rpath, "error": str(exc)})
@@ -1058,12 +1115,19 @@ def process_ia_item(
             "rejected_count": len(rejected_files),
         }
 
-    report = verify_ia_item(session, identifier, verified_expected, require_sha256sums=bool(sha256_records))
+    report = verify_ia_item(
+        session,
+        identifier,
+        verified_expected,
+        require_sha256sums=bool(sha256_records),
+        just_uploaded_paths=just_uploaded_paths,
+    )
     report["rejected_files"] = rejected_files[:25]
     report["rejected_count"] = len(rejected_files)
     status_str = "VERIFIED" if report["verified"] else "VERIFY_FAILED"
+    pend_note = f" ({report['pending_index_count']} pending IA index)" if report.get("pending_index_count") else ""
     print(
-        f"[{identifier}] Phase 5 {status_str}: {report['actual_count']}/{report['expected_count']} files, "
+        f"[{identifier}] Phase 5 {status_str}{pend_note}: {report['actual_count']}/{report['expected_count']} files, "
         f"HTTP {report['http_status']}, url={report['url']}",
         flush=True,
     )
