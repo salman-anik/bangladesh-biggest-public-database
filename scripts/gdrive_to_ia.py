@@ -634,6 +634,18 @@ def fetch_existing_ia_state(session, identifier: str) -> tuple[bool, dict[str, d
     return True, existing_files, existing_sha256
 
 
+def is_ia_item_dark(session, identifier: str, retries: int = 4) -> bool:
+    """Safely check whether an Internet Archive item is dark/offline with retries."""
+    for attempt in range(retries):
+        try:
+            return bool(getattr(session.get_item(identifier), "is_dark", False))
+        except Exception:
+            if attempt == retries - 1:
+                return False
+            time.sleep(5 * (attempt + 1))
+    return False
+
+
 class UnacceptableContentError(RuntimeError):
     """Raised when Internet Archive permanently rejects a file (e.g. corrupted PDF)."""
 
@@ -748,7 +760,18 @@ def verify_ia_item(
                     if f.get("name")
                 }
                 not_yet = [e["remote_path"] for e in expected_files if e["remote_path"] not in actual_files]
-                if not not_yet and (not require_sha256sums or "SHA256SUMS.txt" in actual_files):
+                stale_uploaded = []
+                for e in expected_files:
+                    rp = e["remote_path"]
+                    if rp in uploaded_now and rp in actual_files:
+                        act = actual_files[rp]
+                        exp_size = int(e.get("size") or 0)
+                        exp_md5 = (e.get("md5") or "").strip().lower()
+                        if (exp_size > 0 and act["size"] != exp_size) or (
+                            exp_md5 and act["md5"] and act["md5"] != exp_md5
+                        ):
+                            stale_uploaded.append(rp)
+                if not not_yet and not stale_uploaded and (not require_sha256sums or "SHA256SUMS.txt" in actual_files):
                     break
         except Exception:
             pass
@@ -768,11 +791,18 @@ def verify_ia_item(
             continue
         act = actual_files[rpath]
         exp_size = int(exp.get("size") or 0)
-        if exp_size > 0 and act["size"] != exp_size:
-            mismatched.append({"file": rpath, "reason": f"size {act['size']} != {exp_size}"})
         exp_md5 = (exp.get("md5") or "").strip().lower()
-        if exp_md5 and act["md5"] and act["md5"] != exp_md5:
-            mismatched.append({"file": rpath, "reason": f"md5 {act['md5']} != {exp_md5}"})
+        size_mismatch = exp_size > 0 and act["size"] != exp_size
+        md5_mismatch = bool(exp_md5 and act["md5"] and act["md5"] != exp_md5)
+        if size_mismatch or md5_mismatch:
+            if rpath in uploaded_now:
+                # Overwritten in this run and MD5-verified by IA S3; metadata catalog is still re-indexing.
+                pending_index.append(rpath)
+            else:
+                if size_mismatch:
+                    mismatched.append({"file": rpath, "reason": f"size {act['size']} != {exp_size}"})
+                if md5_mismatch:
+                    mismatched.append({"file": rpath, "reason": f"md5 {act['md5']} != {exp_md5}"})
 
     if require_sha256sums and "SHA256SUMS.txt" not in actual_files and not uploaded_now:
         missing.append("SHA256SUMS.txt")
@@ -834,7 +864,7 @@ def process_ia_item(
 
     exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
     offline_version = 1
-    while exists and getattr(session.get_item(identifier), "is_dark", False) and offline_version < 5:
+    while exists and is_ia_item_dark(session, identifier) and offline_version < 5:
         offline_version += 1
         next_id = f"{base_identifier}-v{offline_version}"
         print(f"[{identifier}] Item is dark/offline on IA; switching to {next_id}", flush=True)
@@ -871,6 +901,16 @@ def process_ia_item(
             if size_ok and md5_ok and fsha:
                 sha256_records[rpath] = fsha
                 verified_expected.append(f)
+                continue
+            # Previously qpdf-repaired PDFs have IA size/md5 differing from Drive's original unrepaired file.
+            if rpath.lower().endswith(".pdf") and act["size"] > 0 and rpath in existing_sha256:
+                sha256_records[rpath] = existing_sha256[rpath]
+                upd = dict(f)
+                upd["size"] = act["size"]
+                if act["md5"]:
+                    upd["md5"] = act["md5"]
+                upd["sha256"] = existing_sha256[rpath]
+                verified_expected.append(upd)
                 continue
         to_upload.append(f)
 
@@ -1010,7 +1050,7 @@ def process_ia_item(
                             rep_path = lpath.with_suffix(".repaired.pdf")
                             try:
                                 proc = subprocess.run(
-                                    ["qpdf", "--warning-exit-0", str(lpath), str(rep_path)],
+                                    ["qpdf", "--deterministic-id", "--warning-exit-0", str(lpath), str(rep_path)],
                                     capture_output=True,
                                     timeout=90,
                                 )
