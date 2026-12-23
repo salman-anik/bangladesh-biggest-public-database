@@ -31,6 +31,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 DEFAULT_MAX_FILES = 950
 DEFAULT_MAX_BYTES = 45 * 1024 * 1024 * 1024  # 45 GiB
+MAX_OFFLINE_VERSION = 15
 DEFAULT_BRAND_LOGO = Path(__file__).resolve().parents[1] / "assets" / "brand_logo.jpg"
 
 JUNK_FILE_NAMES = {
@@ -864,12 +865,28 @@ def process_ia_item(
 
     exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
     offline_version = 1
-    while exists and is_ia_item_dark(session, identifier) and offline_version < 5:
+    while exists and is_ia_item_dark(session, identifier) and offline_version < MAX_OFFLINE_VERSION:
         offline_version += 1
         next_id = f"{base_identifier}-v{offline_version}"
         print(f"[{identifier}] Item is dark/offline on IA; switching to {next_id}", flush=True)
         identifier = next_id
         exists, existing_files, existing_sha256 = fetch_existing_ia_state(session, identifier)
+
+    if exists and is_ia_item_dark(session, identifier):
+        msg = f"All item versions through {identifier} are dark/offline on Internet Archive (cap={MAX_OFFLINE_VERSION})."
+        print(f"[{identifier}] ABORTING item: {msg}", flush=True)
+        return False, {
+            "identifier": identifier,
+            "url": f"https://archive.org/details/{identifier}",
+            "verified": False,
+            "partial": False,
+            "uploaded_or_resumed": 0,
+            "expected_count": len(files),
+            "failed_files": [{"file": "<item>", "error": msg}],
+            "failed_count": 1,
+            "rejected_files": [],
+            "rejected_count": 0,
+        }
 
     if exists and metadata:
         try:
@@ -944,9 +961,12 @@ def process_ia_item(
         return entry, local_tmp, dl_bytes, sha256_hex, md5_hex
 
     hit_time_limit = False
+    item_offline_exhausted = False
     for batch in batches:
         if STOP_EVENT.is_set() or deadline_reached():
             hit_time_limit = True
+            break
+        if item_offline_exhausted:
             break
 
         staged: list[tuple[dict, Path, int, str, str]] = []
@@ -985,10 +1005,9 @@ def process_ia_item(
                     ia_upload_with_retries(
                         session, identifier, files_map, metadata=meta_arg, queue_derive=False
                     )
-                except ItemOfflineError:
-                    if offline_version >= 5:
-                        raise
-                    while offline_version < 5:
+                except ItemOfflineError as off_exc:
+                    switched_ok = False
+                    while offline_version < MAX_OFFLINE_VERSION:
                         offline_version += 1
                         next_id = f"{base_identifier}-v{offline_version}"
                         print(
@@ -999,6 +1018,8 @@ def process_ia_item(
                         exists, existing_files, existing_sha256 = fetch_existing_ia_state(
                             session, identifier
                         )
+                        if exists and is_ia_item_dark(session, identifier):
+                            continue
                         item_created = exists
                         try:
                             ia_upload_with_retries(
@@ -1008,10 +1029,13 @@ def process_ia_item(
                                 metadata=(metadata if not item_created else None),
                                 queue_derive=False,
                             )
+                            switched_ok = True
                             break
-                        except ItemOfflineError:
-                            if offline_version >= 5:
-                                raise
+                        except ItemOfflineError as next_off_exc:
+                            off_exc = next_off_exc
+                    if not switched_ok:
+                        item_offline_exhausted = True
+                        raise off_exc
                 item_created = True
                 for ent, _, dl_bytes, sha256_hex, md5_hex in staged:
                     rpath = ent["remote_path"]
@@ -1085,9 +1109,19 @@ def process_ia_item(
                         if not repaired_ok:
                             print(f"  [REJECTED by IA] {rpath}: {uerr}", flush=True)
                             rejected_files.append({"file": rpath, "error": str(uerr)})
+                    except ItemOfflineError as off_exc:
+                        print(f"  [ABORT item offline] {rpath}: {off_exc}", flush=True)
+                        failed_files.append({"file": rpath, "error": str(off_exc)})
+                        item_offline_exhausted = True
+                        break
                     except Exception as exc:
                         print(f"  [FAIL upload] {rpath}: {exc}", flush=True)
                         failed_files.append({"file": rpath, "error": str(exc)})
+            except ItemOfflineError as exc:
+                for ent, _, _, _, _ in staged:
+                    failed_files.append({"file": ent["remote_path"], "error": str(exc)})
+                print(f"  [ABORT batch - item offline] {len(staged)} files: {exc}", flush=True)
+                item_offline_exhausted = True
             except Exception as exc:
                 for ent, _, _, _, _ in staged:
                     failed_files.append({"file": ent["remote_path"], "error": str(exc)})
@@ -1104,7 +1138,7 @@ def process_ia_item(
         hit_time_limit = True
 
     # Upload SHA256SUMS.txt and brand thumbnail (__ia_thumb.jpg) if we have any uploaded/verified files
-    if sha256_records and item_created:
+    if sha256_records and item_created and not item_offline_exhausted:
         sums_path = tmp_root / f"{identifier}_SHA256SUMS.txt"
         try:
             lines = [f"{sha256_records[k]}  {k}\n" for k in sorted(sha256_records)]
@@ -1135,8 +1169,13 @@ def process_ia_item(
             print(f"[{identifier}] Removing {len(stale_ia)} stale IA file(s) with old domain tags...", flush=True)
             try:
                 ia_item = session.get_item(identifier)
-                for i in range(0, len(stale_ia), 50):
-                    ia_item.delete(files=stale_ia[i : i + 50])
+                deleted_count = 0
+                for fname in stale_ia:
+                    fobj = ia_item.get_file(fname)
+                    if fobj is not None:
+                        fobj.delete(cascade_delete=False, retries=3)
+                        deleted_count += 1
+                print(f"[{identifier}] Deleted {deleted_count}/{len(stale_ia)} stale IA file(s).", flush=True)
             except Exception as exc:
                 print(f"[{identifier}] Warning: failed to delete stale IA files: {exc}", flush=True)
 
