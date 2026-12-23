@@ -108,7 +108,7 @@ jobs:
 
   chain:
     needs: [archive]
-    if: always() && github.event.inputs.plan_only != 'true'
+    if: success() && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
