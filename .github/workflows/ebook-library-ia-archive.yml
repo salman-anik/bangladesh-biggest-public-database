@@ -123,6 +123,7 @@ jobs:
             --ia-prefix "$IA_PREFIX" \
             --title-prefix "Bangladesh Biggest eBook Library — $CAT_NAME" \
             --subjects "Bangladesh,eBooks,Library,Public Database,$CAT_NAME" \
+            --language "ben,eng" \
             --workers "$INPUT_WORKERS" \
             --limit-minutes "$INPUT_LIMIT_MINUTES" \
             --plan-out "/tmp/plan_${IA_PREFIX}.json" \

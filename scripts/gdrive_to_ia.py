@@ -1236,6 +1236,27 @@ def write_step_summary(title: str, reports: list[dict], partial: bool):
     print("\n" + md, flush=True)
 
 
+def clean_subject_tag(tag):
+    """Strip common Google Drive folder-name suffixes from subject tags."""
+    s = re.sub(r"[-_\s]+$", "", (tag or "").strip())
+    s = re.sub(r"-[A-Za-z]$", "", s)
+    return s.strip("-_ ")
+
+
+def build_part_nav_text(plan, idx):
+    """Return Previous/Next Internet Archive links for multi-part series."""
+    if len(plan) <= 1:
+        return ""
+    links = []
+    if idx > 0:
+        prev_id = plan[idx - 1]["identifier"]
+        links.append(f"Previous: https://archive.org/details/{prev_id}")
+    if idx + 1 < len(plan):
+        next_id = plan[idx + 1]["identifier"]
+        links.append(f"Next: https://archive.org/details/{next_id}")
+    return f" Navigation: {' | '.join(links)}." if links else ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Archive any Google Drive folder to Internet Archive (copy-only).")
     parser.add_argument("--folder-id", required=True, help="Google Drive root folder ID")
@@ -1244,6 +1265,7 @@ def main():
     parser.add_argument("--subjects", default="Bangladesh,Public Database", help="Comma-separated IA subjects")
     parser.add_argument("--description", default="", help="Optional IA description")
     parser.add_argument("--mediatype", default="texts", help="IA mediatype (default: texts)")
+    parser.add_argument("--language", default="", help="Optional comma-separated ISO 639-3 languages (e.g. ben,eng)")
     parser.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES)
     parser.add_argument("--max-gb", type=float, default=45.0)
     parser.add_argument("--workers", type=int, default=3)
@@ -1294,18 +1316,20 @@ def main():
     any_failed = False
     hit_time_limit = False
 
-    for item_plan in plan:
+    languages = [x.strip() for x in args.language.split(",") if x.strip()]
+    for idx, item_plan in enumerate(plan):
         if STOP_EVENT.is_set() or deadline_reached():
             hit_time_limit = True
             break
         topics = sorted(
             {
-                f["rel_path"].split("/")[0].strip()
+                clean_subject_tag(f["rel_path"].split("/")[0])
                 for f in item_plan["files"]
-                if "/" in f["rel_path"] and f["rel_path"].split("/")[0].strip()
+                if "/" in f["rel_path"] and clean_subject_tag(f["rel_path"].split("/")[0])
             }
         )
         topic_text = f" Subfolders/Topics: {', '.join(topics[:30])}." if topics else ""
+        nav_text = build_part_nav_text(plan, idx)
         item_subjects = list(dict.fromkeys(subjects + ["Bangladesh Biggest Public Database"] + topics[:20]))
         metadata = {
             "mediatype": args.mediatype,
@@ -1314,9 +1338,12 @@ def main():
             "subject": item_subjects,
             "description": (
                 f"{base_desc} ({item_plan['file_count']} files, "
-                f"{item_plan['total_bytes'] / (1024**3):.2f} GiB).{topic_text}"
+                f"{item_plan['total_bytes'] / (1024**3):.2f} GiB).{topic_text}{nav_text} "
+                f"Master index: https://github.com/salman-anik/bangladesh-biggest-public-database/blob/main/ARCHIVE_INDEX.md"
             ),
         }
+        if languages:
+            metadata["language"] = languages if len(languages) > 1 else languages[0]
         ok, rep = process_ia_item(
             drive,
             session,

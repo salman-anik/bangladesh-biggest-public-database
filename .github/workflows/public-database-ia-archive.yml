@@ -142,6 +142,7 @@ jobs:
             --ia-prefix "$IA_PREFIX" \
             --title-prefix "Bangladesh Biggest Public Database — $CAT_NAME" \
             --subjects "Bangladesh,Public Database,Open Data,$CAT_NAME" \
+            --language "ben,eng" \
             --workers "$INPUT_WORKERS" \
             --limit-minutes "$INPUT_LIMIT_MINUTES" \
             --plan-out "/tmp/plan_${IA_PREFIX}.json" \

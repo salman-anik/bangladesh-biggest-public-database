@@ -252,9 +252,9 @@ def main():
         dist_name = item_plan.get("district", "")
         upazilas = sorted(
             {
-                f["rel_path"].split("/")[0].strip("-_ ")
+                core.clean_subject_tag(f["rel_path"].split("/")[0])
                 for f in item_plan["files"]
-                if "/" in f["rel_path"] and f["rel_path"].split("/")[0].strip("-_ ")
+                if "/" in f["rel_path"] and core.clean_subject_tag(f["rel_path"].split("/")[0])
             }
         )
         subjects = [
@@ -282,17 +282,20 @@ def main():
             else f"Bangladesh Mouza Maps: {dist_name} District, {div_name} Division — CS, SA, RS, BS Cadastral Maps{part_suffix} | Bangladesh Biggest Public Database"
         )
         upazila_text = f" Upazilas included: {', '.join(upazilas)}." if upazilas else ""
+        idx_in_plan = plan.index(item_plan)
+        nav_text = core.build_part_nav_text(plan, idx_in_plan)
         metadata = {
             "mediatype": "texts",
+            "language": ["ben", "eng"],
             "title": seo_title,
             "creator": "Bangladesh Biggest Public Database",
             "subject": subjects,
             "description": (
                 f"Official Bangladesh Mouza Maps (মৌজা ম্যাপ) for {dist_name} District, {div_name} Division "
-                f"({item_plan['file_count']} files, {item_plan['total_bytes'] / (1024**3):.2f} GiB).{upazila_text} "
+                f"({item_plan['file_count']} files, {item_plan['total_bytes'] / (1024**3):.2f} GiB).{upazila_text}{nav_text} "
                 f"Includes CS, SA, RS, BS, and Diara cadastral survey maps in original PDF/image formats. "
                 f"Free public archive by Bangladesh Biggest Public Database: "
-                f"https://github.com/salman-anik/Bangladesh-Biggest-Public-Database"
+                f"https://github.com/salman-anik/bangladesh-biggest-public-database/blob/main/ARCHIVE_INDEX.md"
             ),
         }
         ok, rep = core.process_ia_item(
